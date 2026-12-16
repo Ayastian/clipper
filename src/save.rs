@@ -51,6 +51,7 @@ fn parameter_sets(data: &[u8], codec: Codec) -> Vec<u8> {
         let is_param = match codec {
             Codec::Hevc => matches!((data[s] >> 1) & 0x3f, 32..=34),
             Codec::H264 => matches!(data[s] & 0x1f, 7 | 8),
+            Codec::Av1 => false, // AV1 no usa Annex B; el sequence header lo pone el encoder
         };
         if is_param {
             out.extend_from_slice(&[0, 0, 0, 1]);

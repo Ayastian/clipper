@@ -1,5 +1,7 @@
 //! Icono en la bandeja, hotkey global (Alt+F10) y aviso flotante tipo "OBS notifier".
+//! La ventana de configuracion (settings.rs) usa este mismo bucle de mensajes.
 
+use crate::pipeline::Request;
 use std::sync::mpsc::Sender;
 use std::sync::{Mutex, OnceLock};
 use windows::core::{w, PCWSTR};
@@ -12,6 +14,7 @@ use windows::Win32::UI::WindowsAndMessaging::*;
 
 pub const WM_TRAY: u32 = WM_APP + 1;
 pub const WM_NOTIFY_RESULT: u32 = WM_APP + 2;
+pub const WM_TOOLTIP: u32 = WM_APP + 3;
 const HOTKEY_ID: i32 = 1;
 const TIMER_HIDE: usize = 1;
 const CMD_SAVE: usize = 100;
@@ -21,14 +24,9 @@ const CMD_EXIT: usize = 103;
 const OVERLAY_W: i32 = 360;
 const OVERLAY_H: i32 = 64;
 
-pub enum Request {
-    Save,
-}
-
 struct UiState {
     tx: Sender<Request>,
     overlay: HWND,
-    output_dir: std::path::PathBuf,
 }
 unsafe impl Send for UiState {}
 
@@ -36,8 +34,9 @@ static STATE: OnceLock<Mutex<UiState>> = OnceLock::new();
 /// Texto actual del aviso: (titulo, detalle, exito).
 static MESSAGE: Mutex<(String, String, bool)> = Mutex::new((String::new(), String::new(), true));
 static MAIN_HWND: OnceLock<isize> = OnceLock::new();
+static TOOLTIP: Mutex<String> = Mutex::new(String::new());
 
-fn wide(s: &str) -> Vec<u16> {
+pub fn wide(s: &str) -> Vec<u16> {
     s.encode_utf16().chain(std::iter::once(0)).collect()
 }
 
@@ -51,6 +50,23 @@ pub fn notify(title: &str, detail: &str, ok: bool) {
     }
 }
 
+/// Cambia el tooltip del icono de la bandeja (desde cualquier hilo).
+pub fn set_tooltip(text: &str) {
+    *TOOLTIP.lock().unwrap() = text.to_string();
+    if let Some(&h) = MAIN_HWND.get() {
+        unsafe {
+            let _ = PostMessageW(HWND(h as *mut _), WM_TOOLTIP, WPARAM(0), LPARAM(0));
+        }
+    }
+}
+
+/// Envia un pedido al hilo de control (guardar, aplicar config).
+pub fn send(req: Request) {
+    if let Some(s) = STATE.get() {
+        let _ = s.lock().unwrap().tx.send(req);
+    }
+}
+
 pub fn error_box(text: &str) {
     let t = wide(text);
     unsafe {
@@ -59,7 +75,7 @@ pub fn error_box(text: &str) {
 }
 
 /// Crea las ventanas, registra la hotkey y corre el bucle de mensajes (no retorna).
-pub fn run(tx: Sender<Request>, output_dir: std::path::PathBuf, tooltip: &str) -> ! {
+pub fn run(tx: Sender<Request>) -> ! {
     unsafe {
         let hinst: HINSTANCE = GetModuleHandleW(None).unwrap().into();
 
@@ -107,25 +123,14 @@ pub fn run(tx: Sender<Request>, output_dir: std::path::PathBuf, tooltip: &str) -
         .expect("ventana overlay");
         let _ = SetLayeredWindowAttributes(overlay, COLORREF(0), 235, LWA_ALPHA);
 
-        let _ = STATE.set(Mutex::new(UiState { tx, overlay, output_dir }));
+        let _ = STATE.set(Mutex::new(UiState { tx, overlay }));
         // Aviso pendiente de antes de que existiera la ventana (ej. "Clipper activo").
         if !MESSAGE.lock().unwrap().0.is_empty() {
             show_overlay();
         }
 
         // Tray
-        let mut nid = NOTIFYICONDATAW {
-            cbSize: std::mem::size_of::<NOTIFYICONDATAW>() as u32,
-            hWnd: main,
-            uID: 1,
-            uFlags: NIF_ICON | NIF_MESSAGE | NIF_TIP,
-            uCallbackMessage: WM_TRAY,
-            hIcon: load_app_icon(hinst),
-            ..Default::default()
-        };
-        let tip = wide(tooltip);
-        let n = tip.len().min(nid.szTip.len() - 1);
-        nid.szTip[..n].copy_from_slice(&tip[..n]);
+        let nid = tray_data(main, hinst);
         let _ = Shell_NotifyIconW(NIM_ADD, &nid);
 
         if RegisterHotKey(main, HOTKEY_ID, MOD_ALT | MOD_NOREPEAT, VK_F10.0 as u32).is_err() {
@@ -135,6 +140,12 @@ pub fn run(tx: Sender<Request>, output_dir: std::path::PathBuf, tooltip: &str) -
 
         let mut msg = MSG::default();
         while GetMessageW(&mut msg, None, 0, 0).as_bool() {
+            // Tab / Enter / Esc en la ventana de configuracion.
+            if let Some(dlg) = crate::settings::hwnd() {
+                if IsDialogMessageW(dlg, &msg).as_bool() {
+                    continue;
+                }
+            }
             let _ = TranslateMessage(&msg);
             DispatchMessageW(&msg);
         }
@@ -143,7 +154,23 @@ pub fn run(tx: Sender<Request>, output_dir: std::path::PathBuf, tooltip: &str) -
     }
 }
 
-unsafe fn load_app_icon(hinst: HINSTANCE) -> HICON {
+unsafe fn tray_data(main: HWND, hinst: HINSTANCE) -> NOTIFYICONDATAW {
+    let mut nid = NOTIFYICONDATAW {
+        cbSize: std::mem::size_of::<NOTIFYICONDATAW>() as u32,
+        hWnd: main,
+        uID: 1,
+        uFlags: NIF_ICON | NIF_MESSAGE | NIF_TIP,
+        uCallbackMessage: WM_TRAY,
+        hIcon: load_app_icon(hinst),
+        ..Default::default()
+    };
+    let tip = wide(&TOOLTIP.lock().unwrap());
+    let n = tip.len().min(nid.szTip.len() - 1);
+    nid.szTip[..n].copy_from_slice(&tip[..n]);
+    nid
+}
+
+pub unsafe fn load_app_icon(hinst: HINSTANCE) -> HICON {
     // Icono embebido (resource id 1) si existe; si no, el generico.
     LoadIconW(hinst, PCWSTR(1 as *const u16))
         .or_else(|_| LoadIconW(None, IDI_APPLICATION))
@@ -151,9 +178,11 @@ unsafe fn load_app_icon(hinst: HINSTANCE) -> HICON {
 }
 
 fn request_save() {
-    if let Some(s) = STATE.get() {
-        let _ = s.lock().unwrap().tx.send(Request::Save);
-    }
+    send(Request::Save);
+}
+
+fn open_output_dir() {
+    open_path(&crate::pipeline::current_config().output_dir);
 }
 
 fn open_path(p: &std::path::Path) {
@@ -174,23 +203,15 @@ unsafe extern "system" fn main_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM
             if ev == WM_RBUTTONUP || ev == WM_CONTEXTMENU {
                 show_menu(hwnd);
             } else if ev == WM_LBUTTONDBLCLK {
-                if let Some(s) = STATE.get() {
-                    let dir = s.lock().unwrap().output_dir.clone();
-                    open_path(&dir);
-                }
+                crate::settings::open();
             }
             LRESULT(0)
         }
         WM_COMMAND => {
             match wp.0 & 0xffff {
                 CMD_SAVE => request_save(),
-                CMD_OPEN => {
-                    if let Some(s) = STATE.get() {
-                        let dir = s.lock().unwrap().output_dir.clone();
-                        open_path(&dir);
-                    }
-                }
-                CMD_CONFIG => open_path(&crate::config::config_path()),
+                CMD_OPEN => open_output_dir(),
+                CMD_CONFIG => crate::settings::open(),
                 CMD_EXIT => PostQuitMessage(0),
                 _ => {}
             }
@@ -198,6 +219,12 @@ unsafe extern "system" fn main_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM
         }
         WM_NOTIFY_RESULT => {
             show_overlay();
+            LRESULT(0)
+        }
+        WM_TOOLTIP => {
+            let hinst: HINSTANCE = GetModuleHandleW(None).unwrap_or_default().into();
+            let nid = tray_data(hwnd, hinst);
+            let _ = Shell_NotifyIconW(NIM_MODIFY, &nid);
             LRESULT(0)
         }
         _ => DefWindowProcW(hwnd, msg, wp, lp),
@@ -208,7 +235,8 @@ unsafe fn show_menu(hwnd: HWND) {
     let menu = CreatePopupMenu().unwrap();
     let _ = AppendMenuW(menu, MF_STRING, CMD_SAVE, w!("Guardar clip\tAlt+F10"));
     let _ = AppendMenuW(menu, MF_STRING, CMD_OPEN, w!("Abrir carpeta de clips"));
-    let _ = AppendMenuW(menu, MF_STRING, CMD_CONFIG, w!("Editar configuracion (reiniciar para aplicar)"));
+    let _ = AppendMenuW(menu, MF_STRING, CMD_CONFIG, w!("Configuración…"));
+    let _ = SetMenuDefaultItem(menu, CMD_CONFIG as u32, 0);
     let _ = AppendMenuW(menu, MF_SEPARATOR, 0, None);
     let _ = AppendMenuW(menu, MF_STRING, CMD_EXIT, w!("Salir"));
     let mut pt = POINT::default();

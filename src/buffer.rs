@@ -33,6 +33,11 @@ pub struct Snapshot {
 }
 
 impl Ring {
+    /// Vacia el buffer (al reiniciar el pipeline con otra config los paquetes viejos no sirven).
+    pub fn reset(&mut self, max_bytes: usize) {
+        *self = Ring { max_bytes, ..Ring::default() };
+    }
+
     fn over_cap(&self) -> bool {
         self.max_bytes > 0 && self.video_bytes + self.audio_bytes > self.max_bytes
     }

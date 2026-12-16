@@ -6,22 +6,49 @@ use std::path::PathBuf;
 pub enum Codec {
     H264,
     Hevc,
+    /// Solo se ofrece si hay un encoder AV1 de hardware registrado en Media Foundation.
+    Av1,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+impl Codec {
+    pub fn label(self) -> &'static str {
+        match self {
+            Codec::Hevc => "HEVC",
+            Codec::H264 => "H.264",
+            Codec::Av1 => "AV1",
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum Source {
+    Monitor,
+    Window,
+}
+
+/// Presets de calidad de la ventana de configuracion: (nombre, kbps).
+pub const QUALITY_PRESETS: [(&str, u32); 4] = [("Baja", 6000), ("Media", 10000), ("Alta", 15000), ("Muy alta", 25000)];
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct Config {
     /// Segundos hacia atras que se guardan al clipear.
     pub buffer_seconds: u32,
     /// 30 o 60.
     pub fps: u32,
-    /// "hevc" o "h264".
+    /// "hevc", "h264" o "av1".
     pub codec: Codec,
-    /// Bitrate de video en kbps (CBR). Define la calidad y la RAM usada.
+    /// Bitrate medio de video en kbps (VBR, pico 2x). Define la calidad y la RAM usada.
     pub bitrate_kbps: u32,
+    /// "monitor" o "window".
+    pub source: Source,
     /// 0 = monitor principal; 1, 2, ... = monitor N en orden de enumeracion.
     pub monitor: u32,
-    /// Alto de salida (ej. 1080). 0 = resolucion nativa del monitor.
+    /// Ventana a capturar (source = "window"): se busca por ejecutable y, si hay varias, por titulo.
+    pub window_exe: String,
+    pub window_title: String,
+    /// Alto de salida (ej. 1080). 0 = resolucion nativa.
     pub output_height: u32,
     pub capture_cursor: bool,
     /// Captura el audio del sistema (lo que suena por la salida por defecto).
@@ -39,7 +66,10 @@ impl Default for Config {
             fps: 60,
             codec: Codec::Hevc,
             bitrate_kbps: 15000,
+            source: Source::Monitor,
             monitor: 0,
+            window_exe: String::new(),
+            window_title: String::new(),
             output_height: 0,
             capture_cursor: true,
             audio: true,
@@ -74,16 +104,19 @@ impl Config {
             },
             Err(_) => {
                 let c = Config::default();
-                if let Ok(s) = toml::to_string_pretty(&c) {
-                    let _ = std::fs::write(&path, s);
-                }
+                let _ = c.save();
                 c
             }
         };
         cfg.sanitized()
     }
 
-    fn sanitized(mut self) -> Config {
+    pub fn save(&self) -> std::io::Result<()> {
+        let s = toml::to_string_pretty(self).map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidData, e))?;
+        std::fs::write(config_path(), s)
+    }
+
+    pub fn sanitized(mut self) -> Config {
         self.fps = if self.fps >= 45 { 60 } else { 30 };
         self.buffer_seconds = self.buffer_seconds.clamp(5, 600);
         self.bitrate_kbps = self.bitrate_kbps.clamp(1000, 150_000);
@@ -94,6 +127,19 @@ impl Config {
             144..=175 => 160,
             _ => 192,
         };
+        if self.source == Source::Window && self.window_exe.is_empty() && self.window_title.is_empty() {
+            self.source = Source::Monitor;
+        }
         self
+    }
+
+    /// RAM estimada del buffer en MB: (bitrate medio, pico VBR 2x). El buffer guarda
+    /// ~2 s extra para poder empezar el clip en un keyframe.
+    pub fn estimated_ram_mb(&self) -> (u32, u32) {
+        let secs = (self.buffer_seconds + 2) as u64;
+        let audio = if self.audio { self.audio_bitrate_kbps as u64 } else { 0 };
+        let mean = (self.bitrate_kbps as u64 + audio) * secs / 8 / 1000;
+        let peak = (self.bitrate_kbps as u64 * 2 + audio) * secs / 8 / 1000;
+        (mean as u32, peak as u32)
     }
 }

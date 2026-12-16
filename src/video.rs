@@ -2,37 +2,44 @@
 //! y encoding con el MFT de hardware (AMF en AMD) en modo asincrono.
 
 use crate::buffer::{Packet, SharedRing};
-use crate::capture::{Capture, Gpu};
+use crate::capture::{Capture, Frame, Gpu};
 use crate::config::{Codec, Config};
 use crate::mf::*;
 use crate::util::{now_hns, SendPtr};
 use std::mem::ManuallyDrop;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{mpsc, Arc};
 use std::time::{Duration, Instant};
 use windows::core::{Interface, Result, VARIANT};
+use windows::Win32::Foundation::RECT;
 use windows::Win32::Graphics::Direct3D11::*;
 use windows::Win32::Graphics::Dxgi::Common::*;
 use windows::Win32::Media::MediaFoundation::*;
 
 const POOL: usize = 8;
 
+/// BGRA (textura del ultimo frame) -> NV12 al tamaño del encoder. Si la fuente cambia de
+/// tamaño se reconstruye y la imagen se escala manteniendo la proporcion (bandas negras).
 struct Converter {
     vctx: ID3D11VideoContext,
     vp: ID3D11VideoProcessor,
     input: ID3D11VideoProcessorInputView,
     outputs: Vec<(ID3D11Texture2D, ID3D11VideoProcessorOutputView)>,
     next: usize,
+    gen: u64,
+    src: (u32, u32),
 }
 
 impl Converter {
-    fn new(gpu: &Gpu, cap: &Capture, out_w: u32, out_h: u32, fps: u32) -> Result<Self> {
+    fn new(gpu: &Gpu, frame: &Frame, out_w: u32, out_h: u32, fps: u32) -> Result<Self> {
         unsafe {
             let vdev: ID3D11VideoDevice = gpu.device.cast()?;
             let vctx: ID3D11VideoContext = gpu.context.cast()?;
             let desc = D3D11_VIDEO_PROCESSOR_CONTENT_DESC {
                 InputFrameFormat: D3D11_VIDEO_FRAME_FORMAT_PROGRESSIVE,
                 InputFrameRate: DXGI_RATIONAL { Numerator: fps, Denominator: 1 },
-                InputWidth: cap.width,
-                InputHeight: cap.height,
+                InputWidth: frame.tex_w,
+                InputHeight: frame.tex_h,
                 OutputFrameRate: DXGI_RATIONAL { Numerator: fps, Denominator: 1 },
                 OutputWidth: out_w,
                 OutputHeight: out_h,
@@ -49,7 +56,7 @@ impl Converter {
                 },
             };
             let mut input = None;
-            vdev.CreateVideoProcessorInputView(&cap.latest, &en, &in_desc, Some(&mut input))?;
+            vdev.CreateVideoProcessorInputView(&frame.tex, &en, &in_desc, Some(&mut input))?;
 
             let tex_desc = D3D11_TEXTURE2D_DESC {
                 Width: out_w,
@@ -86,8 +93,33 @@ impl Converter {
             }
             vctx.VideoProcessorSetStreamAutoProcessingMode(&vp, 0, false);
             vctx.VideoProcessorSetStreamFrameFormat(&vp, 0, D3D11_VIDEO_FRAME_FORMAT_PROGRESSIVE);
+            let black = D3D11_VIDEO_COLOR { Anonymous: D3D11_VIDEO_COLOR_0 { RGBA: D3D11_VIDEO_COLOR_RGBA { R: 0.0, G: 0.0, B: 0.0, A: 1.0 } } };
+            vctx.VideoProcessorSetOutputBackgroundColor(&vp, false, &black);
 
-            Ok(Self { vctx, vp, input: input.unwrap(), outputs, next: 0 })
+            let mut c = Self { vctx, vp, input: input.unwrap(), outputs, next: 0, gen: frame.gen, src: (0, 0) };
+            c.set_rects(frame.w, frame.h, out_w, out_h);
+            Ok(c)
+        }
+    }
+
+    fn set_rects(&mut self, w: u32, h: u32, out_w: u32, out_h: u32) {
+        if self.src == (w, h) || w < 2 || h < 2 {
+            return;
+        }
+        self.src = (w, h);
+        // Escala para que entre entero, centrado.
+        let (dw, dh) = if w as u64 * out_h as u64 > h as u64 * out_w as u64 {
+            (out_w, ((h as u64 * out_w as u64 / w as u64) as u32).max(2))
+        } else {
+            (((w as u64 * out_h as u64 / h as u64) as u32).max(2), out_h)
+        };
+        let x = ((out_w - dw) / 2) as i32;
+        let y = ((out_h - dh) / 2) as i32;
+        let src = RECT { left: 0, top: 0, right: w as i32, bottom: h as i32 };
+        let dst = RECT { left: x, top: y, right: x + dw as i32, bottom: y + dh as i32 };
+        unsafe {
+            self.vctx.VideoProcessorSetStreamSourceRect(&self.vp, 0, true, Some(&src));
+            self.vctx.VideoProcessorSetStreamDestRect(&self.vp, 0, true, Some(&dst));
         }
     }
 
@@ -129,12 +161,29 @@ fn set_bool_codec(api: &ICodecAPI, key: &windows::core::GUID, v: bool) {
     }
 }
 
-fn create_encoder(cfg: &Config, gpu: &Gpu, w: u32, h: u32) -> Result<(IMFTransform, String)> {
+pub fn codec_subtype(codec: Codec) -> windows::core::GUID {
+    match codec {
+        Codec::Hevc => MFVideoFormat_HEVC,
+        Codec::H264 => MFVideoFormat_H264,
+        Codec::Av1 => MFVideoFormat_AV1,
+    }
+}
+
+/// Hay algun encoder de hardware para el codec? (la ventana de config oculta AV1 si no).
+pub fn hardware_encoder_available(codec: Codec) -> bool {
+    let info = MFT_REGISTER_TYPE_INFO { guidMajorType: MFMediaType_Video, guidSubtype: codec_subtype(codec) };
+    enum_mfts(MFT_CATEGORY_VIDEO_ENCODER, MFT_ENUM_FLAG_HARDWARE | MFT_ENUM_FLAG_SORTANDFILTER, None, Some(info))
+        .map_or(false, |l| !l.is_empty())
+}
+
+struct Encoder {
+    mft: IMFTransform,
+    _manager: IMFDXGIDeviceManager,
+}
+
+fn create_encoder(cfg: &Config, gpu: &Gpu, w: u32, h: u32) -> Result<(Encoder, String)> {
     unsafe {
-        let subtype = match cfg.codec {
-            Codec::Hevc => MFVideoFormat_HEVC,
-            Codec::H264 => MFVideoFormat_H264,
-        };
+        let subtype = codec_subtype(cfg.codec);
         let out_info = MFT_REGISTER_TYPE_INFO { guidMajorType: MFMediaType_Video, guidSubtype: subtype };
         let list = enum_mfts(
             MFT_CATEGORY_VIDEO_ENCODER,
@@ -157,13 +206,13 @@ fn create_encoder(cfg: &Config, gpu: &Gpu, w: u32, h: u32) -> Result<(IMFTransfo
         let attrs = mft.GetAttributes()?;
         attrs.SetUINT32(&MF_TRANSFORM_ASYNC_UNLOCK, 1)?;
 
-        let (_, manager) = {
+        let manager = {
             let mut token = 0u32;
             let mut manager = None;
             MFCreateDXGIDeviceManager(&mut token, &mut manager)?;
             let manager = manager.unwrap();
             manager.ResetDevice(&gpu.device, token)?;
-            (token, manager)
+            manager
         };
         mft.ProcessMessage(MFT_MESSAGE_SET_D3D_MANAGER, manager.as_raw() as usize)?;
 
@@ -196,8 +245,9 @@ fn create_encoder(cfg: &Config, gpu: &Gpu, w: u32, h: u32) -> Result<(IMFTransfo
         let profile = match cfg.codec {
             Codec::Hevc => eAVEncH265VProfile_Main_420_8.0 as u32,
             Codec::H264 => eAVEncH264VProfile_High.0 as u32,
+            Codec::Av1 => eAVEncAV1VProfile_Main_420_8.0 as u32,
         };
-        out.SetUINT32(&MF_MT_MPEG2_PROFILE, profile)?;
+        let _ = out.SetUINT32(&MF_MT_MPEG2_PROFILE, profile);
         let _ = out.SetUINT32(&MF_MT_YUV_MATRIX, MFVideoTransferMatrix_BT709.0 as u32);
         let _ = out.SetUINT32(&MF_MT_VIDEO_PRIMARIES, MFVideoPrimaries_BT709.0 as u32);
         let _ = out.SetUINT32(&MF_MT_TRANSFER_FUNCTION, MFVideoTransFunc_709.0 as u32);
@@ -214,43 +264,86 @@ fn create_encoder(cfg: &Config, gpu: &Gpu, w: u32, h: u32) -> Result<(IMFTransfo
         mft.SetInputType(0, &inp, 0)?;
 
         // El manager tiene que vivir mientras viva el encoder.
-        std::mem::forget(manager);
-        Ok((mft, name.clone()))
+        Ok((Encoder { mft, _manager: manager }, name.clone()))
     }
 }
 
-/// Arranca el hilo de video. Devuelve cuando el encoder ya esta configurado.
-pub fn start(cfg: &Config, gpu: Gpu, cap: Capture, ring: SharedRing) -> Result<VideoSetup> {
-    // Tamaño de salida: par (requisito de NV12) y escalado si se pidio.
-    let (mut out_w, mut out_h) = (cap.width, cap.height);
-    if cfg.output_height > 0 && cfg.output_height < cap.height {
-        out_h = cfg.output_height;
-        out_w = (cap.width as u64 * out_h as u64 / cap.height as u64) as u32;
-    }
-    out_w &= !1;
-    out_h &= !1;
+/// Hilo de video en marcha. `stop` lo detiene y espera a que termine.
+pub struct VideoHandle {
+    stop: Arc<AtomicBool>,
+    done: mpsc::Receiver<()>,
+}
 
-    let conv = Converter::new(&gpu, &cap, out_w, out_h, cfg.fps)?;
-    let (mft, encoder_name) = create_encoder(cfg, &gpu, out_w, out_h)?;
+impl VideoHandle {
+    pub fn stop(self) {
+        self.stop.store(true, Ordering::SeqCst);
+        if self.done.recv_timeout(Duration::from_secs(3)).is_err() {
+            crate::log!("el hilo de video no termino a tiempo");
+        }
+    }
+}
+
+/// Tamaño de salida: par (requisito de NV12) y escalado si se pidio.
+pub fn output_size(cfg: &Config, w: u32, h: u32) -> (u32, u32) {
+    let (mut out_w, mut out_h) = (w, h);
+    if cfg.output_height > 0 && cfg.output_height < h {
+        out_h = cfg.output_height;
+        out_w = (w as u64 * out_h as u64 / h as u64) as u32;
+    }
+    ((out_w & !1).max(64), (out_h & !1).max(64))
+}
+
+/// Arranca el hilo de video. Devuelve cuando el encoder ya esta configurado.
+pub fn start(cfg: &Config, gpu: Gpu, cap: Capture, ring: SharedRing) -> Result<(VideoSetup, VideoHandle)> {
+    let (out_w, out_h) = output_size(cfg, cap.width, cap.height);
+    let conv = {
+        let f = cap.frame.lock().unwrap();
+        Converter::new(&gpu, &f.0, out_w, out_h, cfg.fps)?
+    };
+    let (enc, encoder_name) = create_encoder(cfg, &gpu, out_w, out_h)?;
     let cfg2 = cfg.clone();
-    let state = SendPtr((conv, mft, cap, gpu));
+    let stop = Arc::new(AtomicBool::new(false));
+    let (done_tx, done) = mpsc::channel();
+    let state = SendPtr((conv, enc, cap, gpu));
+    let stop2 = stop.clone();
     std::thread::Builder::new()
         .name("video".into())
         .spawn(move || {
             let state = state;
-            let (conv, mft, cap, gpu) = state.0;
-            if let Err(e) = run(&cfg2, conv, &mft, ring) {
+            let (conv, enc, cap, gpu) = state.0;
+            let ctx = Ctx { cfg: &cfg2, mft: &enc.mft, cap: &cap, gpu: &gpu, out: (out_w, out_h), stop: &stop2 };
+            unsafe {
+                windows::Win32::Media::timeBeginPeriod(1);
+            }
+            if let Err(e) = run(&ctx, conv, ring) {
                 crate::log!("hilo de video termino con error: {e}");
             }
-            drop((cap, gpu));
+            unsafe {
+                windows::Win32::Media::timeEndPeriod(1);
+                let _ = enc.mft.ProcessMessage(MFT_MESSAGE_NOTIFY_END_STREAMING, 0);
+                if let Ok(s) = enc.mft.cast::<IMFShutdown>() {
+                    let _ = s.Shutdown();
+                }
+            }
+            drop((enc, cap, gpu));
+            let _ = done_tx.send(());
         })
         .expect("spawn video");
-    Ok(VideoSetup { out_w, out_h, encoder_name })
+    Ok((VideoSetup { out_w, out_h, encoder_name }, VideoHandle { stop, done }))
 }
 
-fn run(cfg: &Config, mut conv: Converter, mft: &IMFTransform, ring: SharedRing) -> Result<()> {
+struct Ctx<'a> {
+    cfg: &'a Config,
+    mft: &'a IMFTransform,
+    cap: &'a Capture,
+    gpu: &'a Gpu,
+    out: (u32, u32),
+    stop: &'a AtomicBool,
+}
+
+fn run(ctx: &Ctx, mut conv: Converter, ring: SharedRing) -> Result<()> {
+    let Ctx { cfg, mft, cap, gpu, out: (out_w, out_h), stop } = *ctx;
     unsafe {
-        windows::Win32::Media::timeBeginPeriod(1);
         mft.ProcessMessage(MFT_MESSAGE_COMMAND_FLUSH, 0)?;
         mft.ProcessMessage(MFT_MESSAGE_NOTIFY_BEGIN_STREAMING, 0)?;
         mft.ProcessMessage(MFT_MESSAGE_NOTIFY_START_OF_STREAM, 0)?;
@@ -264,7 +357,7 @@ fn run(cfg: &Config, mut conv: Converter, mft: &IMFTransform, ring: SharedRing) 
         let mut frames: u64 = 0;
         let mut last_stats = Instant::now();
 
-        loop {
+        while !stop.load(Ordering::Relaxed) {
             let ev = events.GetEvent(MEDIA_EVENT_GENERATOR_GET_EVENT_FLAGS(0))?;
             let kind = ev.GetType()?;
             if kind == METransformNeedInput.0 as u32 {
@@ -276,6 +369,24 @@ fn run(cfg: &Config, mut conv: Converter, mft: &IMFTransform, ring: SharedRing) 
                     next = now; // nos atrasamos (ej. PC suspendida): resincroniza
                 }
                 next += interval;
+                // La fuente cambio de tamaño: reconstruye el conversor con la textura nueva.
+                {
+                    let f = cap.frame.lock().unwrap();
+                    if f.0.gen != conv.gen {
+                        match Converter::new(gpu, &f.0, out_w, out_h, cfg.fps) {
+                            Ok(c) => {
+                                crate::log!("fuente redimensionada a {}x{}", f.0.w, f.0.h);
+                                conv = c;
+                            }
+                            Err(e) => {
+                                crate::log!("no se pudo reconstruir el conversor: {e}");
+                                conv.gen = f.0.gen;
+                            }
+                        }
+                    } else {
+                        conv.set_rects(f.0.w, f.0.h, out_w, out_h);
+                    }
+                }
                 let pts = now_hns();
                 let tex = conv.convert()?;
                 let buffer = MFCreateDXGISurfaceBuffer(&ID3D11Texture2D::IID, &tex, 0, false)?;
@@ -335,5 +446,6 @@ fn run(cfg: &Config, mut conv: Converter, mft: &IMFTransform, ring: SharedRing) 
                 }
             }
         }
+        Ok(())
     }
 }

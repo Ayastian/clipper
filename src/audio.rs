@@ -6,6 +6,8 @@ use crate::buffer::{Packet, SharedRing};
 use crate::config::Config;
 use crate::mf::*;
 use crate::util::now_hns;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::Arc;
 use std::time::Duration;
 use windows::core::{Result, GUID};
 use windows::Win32::Media::Audio::*;
@@ -20,23 +22,44 @@ const RATE: u32 = 48_000;
 const CH: u32 = 2;
 const AAC_FRAME: usize = 1024; // muestras por canal en cada frame AAC
 
-pub fn start(cfg: &Config, ring: SharedRing) {
+/// Hilo de audio en marcha; `stop` lo detiene y espera a que termine.
+pub struct AudioHandle {
+    stop: Arc<AtomicBool>,
+    thread: std::thread::JoinHandle<()>,
+}
+
+impl AudioHandle {
+    pub fn stop(self) {
+        self.stop.store(true, Ordering::SeqCst);
+        let _ = self.thread.join();
+    }
+}
+
+pub fn start(cfg: &Config, ring: SharedRing) -> AudioHandle {
     let cfg = cfg.clone();
-    std::thread::Builder::new()
+    let stop = Arc::new(AtomicBool::new(false));
+    let stop2 = stop.clone();
+    let thread = std::thread::Builder::new()
         .name("audio".into())
         .spawn(move || {
             unsafe {
                 let _ = CoInitializeEx(None, COINIT_MULTITHREADED);
             }
             // Si el dispositivo de salida cambia o se desconecta, reintenta.
-            loop {
-                if let Err(e) = run(&cfg, &ring) {
+            while !stop2.load(Ordering::Relaxed) {
+                if let Err(e) = run(&cfg, &ring, &stop2) {
                     crate::log!("audio: {e}; reintentando en 2 s");
+                    for _ in 0..20 {
+                        if stop2.load(Ordering::Relaxed) {
+                            break;
+                        }
+                        std::thread::sleep(Duration::from_millis(100));
+                    }
                 }
-                std::thread::sleep(Duration::from_secs(2));
             }
         })
         .expect("spawn audio");
+    AudioHandle { stop, thread }
 }
 
 struct Aac {
@@ -161,7 +184,7 @@ impl Resampler {
     }
 }
 
-fn run(cfg: &Config, ring: &SharedRing) -> Result<()> {
+fn run(cfg: &Config, ring: &SharedRing, stop: &AtomicBool) -> Result<()> {
     unsafe {
         let (aac, aac_type) = create_aac(cfg.audio_bitrate_kbps)?;
         ring.lock().unwrap().audio_type = Some(blob_of(&aac_type)?);
@@ -206,7 +229,7 @@ fn run(cfg: &Config, ring: &SharedRing) -> Result<()> {
         let mut rs = Resampler { step: in_rate as f64 / RATE as f64, pos: 0.0, prev: [0.0; 2] };
         let mut encoded = Vec::new();
 
-        loop {
+        while !stop.load(Ordering::Relaxed) {
             std::thread::sleep(Duration::from_millis(10));
             loop {
                 let n = capture.GetNextPacketSize()?;
@@ -279,5 +302,7 @@ fn run(cfg: &Config, ring: &SharedRing) -> Result<()> {
                 }
             }
         }
+        let _ = client.Stop();
+        Ok(())
     }
 }
