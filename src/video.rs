@@ -221,7 +221,7 @@ fn create_encoder(cfg: &Config, gpu: &Gpu, w: u32, h: u32) -> Result<(IMFTransfo
 
 /// Arranca el hilo de video. Devuelve cuando el encoder ya esta configurado.
 pub fn start(cfg: &Config, gpu: Gpu, cap: Capture, ring: SharedRing) -> Result<VideoSetup> {
-    // TamaÃƒÂ±o de salida: par (requisito de NV12) y escalado si se pidio.
+    // Tamaño de salida: par (requisito de NV12) y escalado si se pidio.
     let (mut out_w, mut out_h) = (cap.width, cap.height);
     if cfg.output_height > 0 && cfg.output_height < cap.height {
         out_h = cfg.output_height;
