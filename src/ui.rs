@@ -9,6 +9,7 @@ use windows::Win32::Foundation::*;
 use windows::Win32::Graphics::Gdi::*;
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::UI::Input::KeyboardAndMouse::{RegisterHotKey, MOD_ALT, MOD_NOREPEAT, VK_F10};
+use windows::Win32::UI::Controls::{LoadIconMetric, LIM_LARGE, LIM_SMALL};
 use windows::Win32::UI::Shell::*;
 use windows::Win32::UI::WindowsAndMessaging::*;
 
@@ -161,7 +162,7 @@ unsafe fn tray_data(main: HWND, hinst: HINSTANCE) -> NOTIFYICONDATAW {
         uID: 1,
         uFlags: NIF_ICON | NIF_MESSAGE | NIF_TIP,
         uCallbackMessage: WM_TRAY,
-        hIcon: load_app_icon(hinst),
+        hIcon: app_icon(hinst, true),
         ..Default::default()
     };
     let tip = wide(&TOOLTIP.lock().unwrap());
@@ -170,11 +171,19 @@ unsafe fn tray_data(main: HWND, hinst: HINSTANCE) -> NOTIFYICONDATAW {
     nid
 }
 
-pub unsafe fn load_app_icon(hinst: HINSTANCE) -> HICON {
-    // Icono embebido (resource id 1) si existe; si no, el generico.
-    LoadIconW(hinst, PCWSTR(1 as *const u16))
-        .or_else(|_| LoadIconW(None, IDI_APPLICATION))
-        .unwrap_or_default()
+/// Icono de la app (recurso 1, assets/clipper.ico) al tamaño del sistema para el dpi actual:
+/// chico (bandeja, barra de titulo) o grande (barra de tareas, Alt+Tab). Se carga una vez.
+pub unsafe fn app_icon(hinst: HINSTANCE, small: bool) -> HICON {
+    static SMALL: OnceLock<isize> = OnceLock::new();
+    static LARGE: OnceLock<isize> = OnceLock::new();
+    let cell = if small { &SMALL } else { &LARGE };
+    let h = *cell.get_or_init(|| {
+        let lim = if small { LIM_SMALL } else { LIM_LARGE };
+        LoadIconMetric(hinst, PCWSTR(1 as *const u16), lim)
+            .or_else(|_| LoadIconW(None, IDI_APPLICATION))
+            .map_or(0, |h| h.0 as isize)
+    });
+    HICON(h as *mut _)
 }
 
 fn request_save() {

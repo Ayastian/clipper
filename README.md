@@ -26,7 +26,9 @@ tope absoluto. Guardar un clip tarda ~100 ms porque no se recodifica nada.
 ## Uso
 
 - `cargo build --release` → `target\release\clipper.exe` (~1,7 MB, sin DLLs externas; el grueso son los pesos
-  del modelo RNNoise). `build.rs` embebe un manifest con Common Controls v6.
+  del modelo RNNoise). `build.rs` embebe un manifest con Common Controls v6 y el icono.
+- Icono: `assets/clipper.ico` (16–256 px), generado por `python -I assets/make_icon.py` (solo
+  biblioteca estándar). `build.rs` lo convierte a un `.res` y lo pasa al linker, sin `rc.exe`.
 - Al iniciar aparece un ícono en la bandeja:
   - **Alt+F10** o *Guardar clip*: guarda los últimos N segundos.
   - Doble clic o *Configuración…*: abre la ventana de configuración.

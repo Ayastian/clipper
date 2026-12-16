@@ -296,16 +296,19 @@ unsafe fn text_format(dw: &IDWriteFactory, size: f32, weight: DWRITE_FONT_WEIGHT
 
 unsafe fn create() -> windows::core::Result<()> {
     let hinst: HINSTANCE = GetModuleHandleW(None)?.into();
-    let wc = WNDCLASSW {
+    let wc = WNDCLASSEXW {
+        cbSize: std::mem::size_of::<WNDCLASSEXW>() as u32,
         style: CS_HREDRAW | CS_VREDRAW,
         lpfnWndProc: Some(wnd_proc),
         hInstance: hinst,
         lpszClassName: w!("ClipperSettings"),
         hCursor: LoadCursorW(None, IDC_ARROW).unwrap_or_default(),
-        hIcon: ui::load_app_icon(hinst),
+        // Grande: barra de tareas y Alt+Tab; chico: barra de titulo.
+        hIcon: ui::app_icon(hinst, false),
+        hIconSm: ui::app_icon(hinst, true),
         ..Default::default()
     };
-    RegisterClassW(&wc); // falla sin consecuencias si ya estaba registrada
+    RegisterClassExW(&wc); // falla sin consecuencias si ya estaba registrada
     allow_dark_menus();
 
     let d2d: ID2D1Factory = D2D1CreateFactory(D2D1_FACTORY_TYPE_SINGLE_THREADED, None)?;
