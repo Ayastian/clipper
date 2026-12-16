@@ -41,7 +41,7 @@ fn main() {
 
     let cfg = config::Config::load();
     log!("config: {cfg:?}");
-    let ring: SharedRing = Arc::new(Mutex::new(Ring::default()));
+    let ring: SharedRing = Arc::new(Mutex::new(Ring { max_bytes: cfg.max_buffer_mb as usize * 1024 * 1024, ..Ring::default() }));
 
     let setup = (|| -> windows::core::Result<(String, video::VideoSetup)> {
         let gpu = capture::create_gpu()?;

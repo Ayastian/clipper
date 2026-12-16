@@ -28,6 +28,8 @@ pub struct Config {
     pub audio: bool,
     pub audio_bitrate_kbps: u32,
     pub output_dir: PathBuf,
+    /// Tope de RAM del buffer en MB. Si un juego muy movido lo supera, se acorta la ventana.
+    pub max_buffer_mb: u32,
 }
 
 impl Default for Config {
@@ -43,6 +45,7 @@ impl Default for Config {
             audio: true,
             audio_bitrate_kbps: 192,
             output_dir: PathBuf::from(r"V:\Videos"),
+            max_buffer_mb: 1024,
         }
     }
 }
@@ -84,6 +87,7 @@ impl Config {
         self.fps = if self.fps >= 45 { 60 } else { 30 };
         self.buffer_seconds = self.buffer_seconds.clamp(5, 600);
         self.bitrate_kbps = self.bitrate_kbps.clamp(1000, 150_000);
+        self.max_buffer_mb = self.max_buffer_mb.clamp(64, 16_384);
         self.audio_bitrate_kbps = match self.audio_bitrate_kbps {
             0..=111 => 96,
             112..=143 => 128,

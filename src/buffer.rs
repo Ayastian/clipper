@@ -19,6 +19,8 @@ pub struct Ring {
     pub audio_type: Option<Vec<u8>>,
     pub video_bytes: usize,
     pub audio_bytes: usize,
+    /// Tope de RAM del buffer (0 = sin tope). Si se supera, se descartan los GOP mas viejos.
+    pub max_bytes: usize,
 }
 
 pub type SharedRing = Arc<Mutex<Ring>>;
@@ -31,6 +33,10 @@ pub struct Snapshot {
 }
 
 impl Ring {
+    fn over_cap(&self) -> bool {
+        self.max_bytes > 0 && self.video_bytes + self.audio_bytes > self.max_bytes
+    }
+
     pub fn push_video(&mut self, p: Packet, keep_hns: i64) {
         self.video_bytes += p.data.len();
         let newest = p.pts;
@@ -42,7 +48,7 @@ impl Ring {
             // Buscamos el segundo keyframe: si ya es anterior al limite, todo lo previo sobra.
             let second_key = self.video.iter().skip(1).position(|q| q.keyframe).map(|i| i + 1);
             match second_key {
-                Some(idx) if self.video[idx].pts <= limit => {
+                Some(idx) if self.video[idx].pts <= limit || self.over_cap() => {
                     for _ in 0..idx {
                         if let Some(old) = self.video.pop_front() {
                             self.video_bytes -= old.data.len();
