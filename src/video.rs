@@ -156,7 +156,6 @@ fn create_encoder(cfg: &Config, gpu: &Gpu, w: u32, h: u32) -> Result<(IMFTransfo
 
         let attrs = mft.GetAttributes()?;
         attrs.SetUINT32(&MF_TRANSFORM_ASYNC_UNLOCK, 1)?;
-        let _ = attrs.SetUINT32(&MF_LOW_LATENCY, 1);
 
         let (_, manager) = {
             let mut token = 0u32;
@@ -171,14 +170,19 @@ fn create_encoder(cfg: &Config, gpu: &Gpu, w: u32, h: u32) -> Result<(IMFTransfo
         let fps = cfg.fps;
         let bitrate = cfg.bitrate_kbps * 1000;
         if let Ok(api) = mft.cast::<ICodecAPI>() {
-            set_u32_codec(&api, &CODECAPI_AVEncCommonRateControlMode, eAVEncCommonRateControlMode_CBR.0 as u32);
+            // VBR con pico acotado y buffer de 1 s. Con CBR + baja latencia el buffer era de
+            // ~1 frame: cada keyframe se comia los bits y el frame siguiente salia borroso
+            // (parpadeo cada segundo) y con una franja donde se acababan los bits.
+            set_u32_codec(&api, &CODECAPI_AVEncCommonRateControlMode, eAVEncCommonRateControlMode_PeakConstrainedVBR.0 as u32);
             set_u32_codec(&api, &CODECAPI_AVEncCommonMeanBitRate, bitrate);
-            // Keyframe cada 1 s: el clip puede empezar a lo sumo 1 s antes de lo pedido.
-            set_u32_codec(&api, &CODECAPI_AVEncMPVGOPSize, fps);
+            set_u32_codec(&api, &CODECAPI_AVEncCommonMaxBitRate, bitrate.saturating_mul(3) / 2);
+            set_u32_codec(&api, &CODECAPI_AVEncCommonBufferSize, bitrate);
+            // Keyframe cada 2 s: el clip puede empezar hasta 2 s antes de lo pedido.
+            set_u32_codec(&api, &CODECAPI_AVEncMPVGOPSize, fps * 2);
             set_u32_codec(&api, &CODECAPI_AVEncMPVDefaultBPictureCount, 0);
-            set_bool_codec(&api, &CODECAPI_AVLowLatencyMode, true);
-            // 0 = velocidad ... 100 = calidad. 70 da buena calidad sin cargar la GPU.
-            set_u32_codec(&api, &CODECAPI_AVEncCommonQualityVsSpeed, 70);
+            set_bool_codec(&api, &CODECAPI_AVLowLatencyMode, false);
+            // 0 = velocidad ... 100 = calidad (AMD: preset "quality" por sobre 66).
+            set_u32_codec(&api, &CODECAPI_AVEncCommonQualityVsSpeed, 100);
         }
 
         let out = MFCreateMediaType()?;
@@ -217,7 +221,7 @@ fn create_encoder(cfg: &Config, gpu: &Gpu, w: u32, h: u32) -> Result<(IMFTransfo
 
 /// Arranca el hilo de video. Devuelve cuando el encoder ya esta configurado.
 pub fn start(cfg: &Config, gpu: Gpu, cap: Capture, ring: SharedRing) -> Result<VideoSetup> {
-    // Tamaño de salida: par (requisito de NV12) y escalado si se pidio.
+    // TamaÃ±o de salida: par (requisito de NV12) y escalado si se pidio.
     let (mut out_w, mut out_h) = (cap.width, cap.height);
     if cfg.output_height > 0 && cfg.output_height < cap.height {
         out_h = cfg.output_height;
