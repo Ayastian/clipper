@@ -5,7 +5,8 @@
 use crate::buffer::{Ring, SharedRing};
 use crate::capture::{self, Target};
 use crate::config::{Config, Source};
-use crate::{audio, log, save, ui, video};
+use crate::i18n::tr;
+use crate::{audio, hotkey, log, save, ui, video};
 use std::sync::mpsc::{self, RecvTimeoutError, Sender};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
@@ -27,6 +28,15 @@ static CURRENT: Mutex<Option<Config>> = Mutex::new(None);
 /// Config activa (la que esta usando el pipeline).
 pub fn current_config() -> Config {
     CURRENT.lock().unwrap().clone().unwrap_or_default()
+}
+
+/// "Últimos 30 s - Alt + F10 para guardar".
+pub fn ready_detail(seconds: u32, hotkey: &str) -> String {
+    if crate::i18n::is_es() {
+        format!("Últimos {seconds} s - {hotkey} para guardar")
+    } else {
+        format!("Last {seconds} s - {hotkey} to save")
+    }
 }
 
 struct Running {
@@ -54,6 +64,8 @@ struct Worker {
     /// Ventana que se esta capturando (se verifica cada 2 s que siga existiendo: el evento
     /// Closed de WGC no siempre llega sin un DispatcherQueue).
     window: Option<HWND>,
+    /// Alto de salida del encoder (para el tooltip).
+    out_h: u32,
 }
 
 /// Arranca el hilo de control con la config inicial. Devuelve error si el primer
@@ -69,7 +81,7 @@ pub fn spawn(cfg: Config) -> Result<Sender<Request>, String> {
                 let _ = CoInitializeEx(None, COINIT_MULTITHREADED);
             }
             let ring: SharedRing = Arc::new(Mutex::new(Ring::default()));
-            let mut w = Worker { cfg, ring, tx: tx2, running: None, gen: 0, waiting_window: false, window: None };
+            let mut w = Worker { cfg, ring, tx: tx2, running: None, gen: 0, waiting_window: false, window: None, out_h: 0 };
             match w.start() {
                 Ok(()) => {
                     let _ = ready_tx.send(Ok(()));
@@ -103,7 +115,7 @@ impl Worker {
                             log!("ventana encontrada de nuevo: {} ({})", wi.title, wi.exe);
                             self.restart_or_report();
                             if !self.waiting_window {
-                                ui::notify("Ventana encontrada", &wi.title, true);
+                                ui::notify(tr("Ventana encontrada", "Window found"), &wi.title, true);
                             }
                         }
                         continue;
@@ -135,7 +147,11 @@ impl Worker {
             log!("la ventana capturada se cerro; esperando a que vuelva");
             self.window = None;
             self.waiting_window = true;
-            ui::notify("Ventana cerrada", "Se conserva el buffer; se retoma al reabrirla", false);
+            ui::notify(
+                tr("Ventana cerrada", "Window closed"),
+                tr("Se conserva el buffer; se retoma al reabrirla", "The buffer is kept; capture resumes when it reopens"),
+                false,
+            );
         } else {
             log!("el monitor capturado ya no esta; reiniciando con el principal");
             self.restart_or_report();
@@ -148,11 +164,11 @@ impl Worker {
             Ok(p) => {
                 let name = p.file_name().unwrap_or_default().to_string_lossy().to_string();
                 log!("clip guardado: {} ({} ms)", p.display(), t.elapsed().as_millis());
-                ui::notify("Repetición guardada", &name, true);
+                ui::notify(tr("Repetición guardada", "Replay saved"), &name, true);
             }
             Err(e) => {
                 log!("error guardando clip: {e}");
-                ui::notify("Error al guardar", &e, false);
+                ui::notify(tr("Error al guardar", "Could not save"), &e, false);
             }
         }
     }
@@ -162,29 +178,53 @@ impl Worker {
             return;
         }
         log!("aplicando config nueva: {new:?}");
+        // Idioma y atajo ya los aplico el hilo de UI: no hace falta reiniciar la captura.
+        let restart = !new.same_pipeline(&self.cfg);
         let old = std::mem::replace(&mut self.cfg, new);
-        match self.restart() {
+        let result = if restart { self.restart() } else { Ok(()) };
+        match result {
             Ok(()) => {
+                *CURRENT.lock().unwrap() = Some(self.cfg.clone());
+                self.update_tooltip();
                 if let Err(e) = self.cfg.save() {
                     log!("no se pudo escribir la config: {e}");
-                    ui::notify("Aplicada, pero no se pudo guardar", &e.to_string(), false);
+                    ui::notify(tr("Aplicada, pero no se pudo guardar", "Applied, but could not be saved"), &e.to_string(), false);
                 } else if !self.waiting_window {
-                    ui::notify("Configuración aplicada", &format!("Últimos {} s - Alt+F10 para guardar", self.cfg.buffer_seconds), true);
+                    ui::notify(
+                        tr("Configuración aplicada", "Settings applied"),
+                        &ready_detail(self.cfg.buffer_seconds, &hotkey::display_str(&self.cfg.hotkey)),
+                        true,
+                    );
                 }
             }
             Err(e) => {
                 log!("la config nueva fallo ({e}); vuelvo a la anterior");
-                ui::notify("No se pudo aplicar", &e, false);
-                self.cfg = old;
+                ui::notify(tr("No se pudo aplicar", "Could not apply"), &e, false);
+                // El idioma y el atajo nuevos se mantienen (ya estan activos en la UI).
+                self.cfg = Config { hotkey: self.cfg.hotkey.clone(), language: self.cfg.language, ..old };
                 self.restart_or_report();
+                let _ = self.cfg.save();
             }
         }
+    }
+
+    fn update_tooltip(&self) {
+        let cfg = &self.cfg;
+        ui::set_tooltip(&format!(
+            "Clipper - {}s, {}p{} {}{} ({})",
+            cfg.buffer_seconds,
+            self.out_h,
+            cfg.fps,
+            cfg.codec.label(),
+            if cfg.microphone { " + mic" } else { "" },
+            hotkey::display_str(&cfg.hotkey)
+        ));
     }
 
     fn restart_or_report(&mut self) {
         if let Err(e) = self.restart() {
             log!("error reiniciando el pipeline: {e}");
-            ui::notify("Error de captura", &e, false);
+            ui::notify(tr("Error de captura", "Capture error"), &e, false);
         }
     }
 
@@ -215,9 +255,10 @@ impl Worker {
                     // Mientras no exista la ventana se graba el monitor principal.
                     self.waiting_window = true;
                     log!("no se encontro la ventana {} / {:?}; capturando el monitor principal", cfg.window_exe, cfg.window_title);
+                    let name = if cfg.window_exe.is_empty() { &cfg.window_title } else { &cfg.window_exe };
                     ui::notify(
-                        "Ventana no encontrada",
-                        &format!("Grabando el monitor principal hasta que abra {}", if cfg.window_exe.is_empty() { &cfg.window_title } else { &cfg.window_exe }),
+                        tr("Ventana no encontrada", "Window not found"),
+                        &format!("{} {name}", tr("Grabando el monitor principal hasta que abra", "Recording the main monitor until it opens:")),
                         false,
                     );
                     (Target::Monitor(capture::primary_monitor()), "monitor principal (provisorio)".to_string())
@@ -236,15 +277,9 @@ impl Worker {
         let audio = cfg.has_audio().then(|| audio::start(&cfg, self.ring.clone()));
         self.running = Some(Running { video: vh, audio });
 
-        *CURRENT.lock().unwrap() = Some(cfg.clone());
-        ui::set_tooltip(&format!(
-            "Clipper - {}s, {}p{} {}{} (Alt+F10)",
-            cfg.buffer_seconds,
-            vs.out_h,
-            cfg.fps,
-            cfg.codec.label(),
-            if cfg.microphone { " + mic" } else { "" }
-        ));
+        self.out_h = vs.out_h;
+        *CURRENT.lock().unwrap() = Some(cfg);
+        self.update_tooltip();
         Ok(())
     }
 }

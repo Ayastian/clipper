@@ -1,6 +1,8 @@
-//! Icono en la bandeja, hotkey global (Alt+F10) y aviso flotante tipo "OBS notifier".
+//! Icono en la bandeja, atajo global (configurable, Alt+F10 por defecto) y aviso flotante tipo "OBS notifier".
 //! La ventana de configuracion (settings.rs) usa este mismo bucle de mensajes.
 
+use crate::hotkey::Hotkey;
+use crate::i18n::tr;
 use crate::pipeline::Request;
 use std::sync::mpsc::Sender;
 use std::sync::{Mutex, OnceLock};
@@ -8,7 +10,7 @@ use windows::core::{w, PCWSTR};
 use windows::Win32::Foundation::*;
 use windows::Win32::Graphics::Gdi::*;
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
-use windows::Win32::UI::Input::KeyboardAndMouse::{RegisterHotKey, MOD_ALT, MOD_NOREPEAT, VK_F10};
+use windows::Win32::UI::Input::KeyboardAndMouse::{RegisterHotKey, UnregisterHotKey, MOD_NOREPEAT};
 use windows::Win32::UI::Controls::{LoadIconMetric, LIM_LARGE, LIM_SMALL};
 use windows::Win32::UI::Shell::*;
 use windows::Win32::UI::WindowsAndMessaging::*;
@@ -36,6 +38,55 @@ static STATE: OnceLock<Mutex<UiState>> = OnceLock::new();
 static MESSAGE: Mutex<(String, String, bool)> = Mutex::new((String::new(), String::new(), true));
 static MAIN_HWND: OnceLock<isize> = OnceLock::new();
 static TOOLTIP: Mutex<String> = Mutex::new(String::new());
+/// Atajo registrado (texto de la config); vacio si no se pudo registrar.
+static HOTKEY: Mutex<String> = Mutex::new(String::new());
+
+fn main_hwnd() -> HWND {
+    HWND(MAIN_HWND.get().copied().unwrap_or(0) as *mut _)
+}
+
+/// Registra el atajo global (solo desde el hilo de UI). Si falla (otra app lo usa) se
+/// vuelve a registrar el anterior y devuelve false.
+pub fn register_hotkey(text: &str) -> bool {
+    let Some(h) = Hotkey::parse(text) else { return false };
+    let mut cur = HOTKEY.lock().unwrap();
+    if *cur == text {
+        return true;
+    }
+    unsafe {
+        let _ = UnregisterHotKey(main_hwnd(), HOTKEY_ID);
+        if RegisterHotKey(main_hwnd(), HOTKEY_ID, h.mods | MOD_NOREPEAT, h.vk).is_ok() {
+            *cur = text.to_string();
+            return true;
+        }
+        crate::log!("no se pudo registrar el atajo {text}");
+        if let Some(old) = Hotkey::parse(&cur) {
+            if RegisterHotKey(main_hwnd(), HOTKEY_ID, old.mods | MOD_NOREPEAT, old.vk).is_err() {
+                cur.clear();
+            }
+        }
+    }
+    false
+}
+
+/// Suspende el atajo global mientras se captura uno nuevo en la configuracion (si no,
+/// presionar el actual guardaria un clip en vez de llegar a la ventana).
+pub fn suspend_hotkey(suspend: bool) {
+    let cur = HOTKEY.lock().unwrap();
+    let Some(h) = Hotkey::parse(&cur) else { return };
+    unsafe {
+        if suspend {
+            let _ = UnregisterHotKey(main_hwnd(), HOTKEY_ID);
+        } else {
+            let _ = RegisterHotKey(main_hwnd(), HOTKEY_ID, h.mods | MOD_NOREPEAT, h.vk);
+        }
+    }
+}
+
+/// Atajo actual para mostrar ("Alt + F10").
+pub fn hotkey_label() -> String {
+    crate::hotkey::display_str(&crate::pipeline::current_config().hotkey)
+}
 
 pub fn wide(s: &str) -> Vec<u16> {
     s.encode_utf16().chain(std::iter::once(0)).collect()
@@ -134,15 +185,21 @@ pub fn run(tx: Sender<Request>) -> ! {
         let nid = tray_data(main, hinst);
         let _ = Shell_NotifyIconW(NIM_ADD, &nid);
 
-        if RegisterHotKey(main, HOTKEY_ID, MOD_ALT | MOD_NOREPEAT, VK_F10.0 as u32).is_err() {
-            crate::log!("no se pudo registrar Alt+F10 (otra app la usa, ej. Adrenalin / NVIDIA)");
-            notify("Alt+F10 ocupado", "Otra app usa la hotkey. Usa el menu de la bandeja.", false);
+        let hk = crate::pipeline::current_config().hotkey;
+        if !register_hotkey(&hk) {
+            let label = crate::hotkey::display_str(&hk);
+            notify(
+                &format!("{label} {}", tr("ocupado", "is taken")),
+                tr("Otra app usa el atajo. Cámbialo en Configuración.", "Another app uses this shortcut. Change it in Settings."),
+                false,
+            );
         }
 
         let mut msg = MSG::default();
         while GetMessageW(&mut msg, None, 0, 0).as_bool() {
-            // Tab / Enter / Esc en la ventana de configuracion.
-            if let Some(dlg) = crate::settings::hwnd() {
+            // Tab / Enter / Esc en la ventana de configuracion (salvo capturando un atajo:
+            // ahi todas las teclas van a la ventana).
+            if let Some(dlg) = crate::settings::hwnd().filter(|_| !crate::settings::capturing()) {
                 if IsDialogMessageW(dlg, &msg).as_bool() {
                     continue;
                 }
@@ -242,12 +299,16 @@ unsafe extern "system" fn main_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM
 
 unsafe fn show_menu(hwnd: HWND) {
     let menu = CreatePopupMenu().unwrap();
-    let _ = AppendMenuW(menu, MF_STRING, CMD_SAVE, w!("Guardar clip\tAlt+F10"));
-    let _ = AppendMenuW(menu, MF_STRING, CMD_OPEN, w!("Abrir carpeta de clips"));
-    let _ = AppendMenuW(menu, MF_STRING, CMD_CONFIG, w!("Configuración…"));
+    let save = wide(&format!("{}\t{}", tr("Guardar clip", "Save clip"), hotkey_label()));
+    let open = wide(tr("Abrir carpeta de clips", "Open clips folder"));
+    let config = wide(tr("Configuración…", "Settings…"));
+    let exit = wide(tr("Salir", "Exit"));
+    let _ = AppendMenuW(menu, MF_STRING, CMD_SAVE, PCWSTR(save.as_ptr()));
+    let _ = AppendMenuW(menu, MF_STRING, CMD_OPEN, PCWSTR(open.as_ptr()));
+    let _ = AppendMenuW(menu, MF_STRING, CMD_CONFIG, PCWSTR(config.as_ptr()));
     let _ = SetMenuDefaultItem(menu, CMD_CONFIG as u32, 0);
     let _ = AppendMenuW(menu, MF_SEPARATOR, 0, None);
-    let _ = AppendMenuW(menu, MF_STRING, CMD_EXIT, w!("Salir"));
+    let _ = AppendMenuW(menu, MF_STRING, CMD_EXIT, PCWSTR(exit.as_ptr()));
     let mut pt = POINT::default();
     let _ = GetCursorPos(&mut pt);
     let _ = SetForegroundWindow(hwnd);

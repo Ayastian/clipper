@@ -1,4 +1,5 @@
 use serde::{Deserialize, Serialize};
+use crate::i18n::Lang;
 use std::path::PathBuf;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -27,8 +28,9 @@ pub enum Source {
     Window,
 }
 
-/// Presets de calidad de la ventana de configuracion: (nombre, kbps).
-pub const QUALITY_PRESETS: [(&str, u32); 4] = [("Baja", 6000), ("Media", 10000), ("Alta", 15000), ("Muy alta", 25000)];
+/// Presets de calidad de la ventana de configuracion: (nombre es, nombre en, kbps).
+pub const QUALITY_PRESETS: [(&str, &str, u32); 4] =
+    [("Baja", "Low", 6000), ("Media", "Medium", 10000), ("Alta", "High", 15000), ("Muy alta", "Ultra", 25000)];
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
@@ -63,6 +65,10 @@ pub struct Config {
     pub output_dir: PathBuf,
     /// Tope de RAM del buffer en MB. Si un juego muy movido lo supera, se acorta la ventana.
     pub max_buffer_mb: u32,
+    /// Atajo global para guardar el clip (ej. "Alt+F10", "Ctrl+Shift+F9").
+    pub hotkey: String,
+    /// Idioma de la interfaz: "auto", "en" o "es".
+    pub language: Lang,
 }
 
 impl Default for Config {
@@ -83,10 +89,30 @@ impl Default for Config {
             mic_noise_suppression: true,
             mic_gain: 1.0,
             audio_bitrate_kbps: 192,
-            output_dir: PathBuf::from(r"V:\Videos"),
+            output_dir: default_output_dir(),
             max_buffer_mb: 1024,
+            hotkey: crate::hotkey::DEFAULT.to_string(),
+            language: Lang::Auto,
         }
     }
+}
+
+/// Carpeta de videos del usuario + "Clipper" (ej. C:\Users\x\Videos\Clipper).
+fn default_output_dir() -> PathBuf {
+    use windows::Win32::System::Com::CoTaskMemFree;
+    use windows::Win32::UI::Shell::{FOLDERID_Videos, SHGetKnownFolderPath, KF_FLAG_DEFAULT};
+    let videos = unsafe {
+        SHGetKnownFolderPath(&FOLDERID_Videos, KF_FLAG_DEFAULT, None).ok().map(|p| {
+            let s = p.to_string().unwrap_or_default();
+            CoTaskMemFree(Some(p.0 as *const _));
+            PathBuf::from(s)
+        })
+    };
+    videos
+        .filter(|p| !p.as_os_str().is_empty())
+        .or_else(|| std::env::var_os("USERPROFILE").map(|h| PathBuf::from(h).join("Videos")))
+        .unwrap_or_else(|| PathBuf::from("."))
+        .join("Clipper")
 }
 
 pub fn app_dir() -> PathBuf {
@@ -137,10 +163,21 @@ impl Config {
             144..=175 => 160,
             _ => 192,
         };
+        if crate::hotkey::Hotkey::parse(&self.hotkey).is_none() {
+            self.hotkey = crate::hotkey::DEFAULT.to_string();
+        }
         if self.source == Source::Window && self.window_exe.is_empty() && self.window_title.is_empty() {
             self.source = Source::Monitor;
         }
         self
+    }
+
+    /// Solo difieren en cosas que no requieren reiniciar la captura (idioma, atajo)?
+    pub fn same_pipeline(&self, other: &Config) -> bool {
+        let mut a = self.clone();
+        a.hotkey = other.hotkey.clone();
+        a.language = other.language;
+        a == *other
     }
 
     /// Hay alguna fuente de audio (sistema o microfono)?

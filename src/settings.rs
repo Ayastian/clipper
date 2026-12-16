@@ -9,6 +9,8 @@
 
 use crate::capture::{self, MonitorInfo};
 use crate::config::{Codec, Config, Source, QUALITY_PRESETS};
+use crate::hotkey::{self, Hotkey};
+use crate::i18n::{self, tr, Lang};
 use crate::pipeline::{self, Request};
 use crate::ui::{self, wide};
 use std::cell::RefCell;
@@ -24,7 +26,10 @@ use windows::Win32::Graphics::Gdi::*;
 use windows::Win32::System::Com::{CoCreateInstance, CoTaskMemFree, CLSCTX_INPROC_SERVER};
 use windows::Win32::System::LibraryLoader::{GetModuleHandleW, GetProcAddress, LoadLibraryW};
 use windows::Win32::UI::HiDpi::{AdjustWindowRectExForDpi, GetDpiForWindow};
-use windows::Win32::UI::Input::KeyboardAndMouse::{ReleaseCapture, SetCapture, TrackMouseEvent, TME_LEAVE, TRACKMOUSEEVENT};
+use windows::Win32::UI::Input::KeyboardAndMouse::{
+    GetKeyState, ReleaseCapture, SetCapture, SetFocus, TrackMouseEvent, TME_LEAVE, TRACKMOUSEEVENT, VK_CONTROL, VK_ESCAPE, VK_LWIN, VK_MENU,
+    VK_RWIN, VK_SHIFT,
+};
 use windows::Win32::UI::Shell::*;
 use windows::Win32::UI::WindowsAndMessaging::*;
 
@@ -49,7 +54,7 @@ const C_KNOB_ON: u32 = 0xffffff;
 
 // Medidas en DIP (px a 96 dpi).
 const WIN_W: f32 = 884.0;
-const WIN_H: f32 = 578.0;
+const WIN_H: f32 = 648.0;
 const MARGIN: f32 = 24.0;
 const LEFT_W: f32 = 430.0;
 const GAP: f32 = 16.0;
@@ -63,7 +68,8 @@ const LABEL_W: f32 = 130.0;
 const SECONDS: [u32; 4] = [15, 30, 60, 120];
 /// Bitrates tipicos en kbps (incluyen los de los presets de calidad).
 const BITRATES: [u32; 7] = [6000, 10000, 15000, 20000, 25000, 35000, 50000];
-const HEIGHTS: [(u32, &str); 3] = [(0, "Nativa"), (1080, "1080p"), (720, "720p")];
+const HEIGHTS: [u32; 3] = [0, 1080, 720];
+const LANGS: [Lang; 3] = [Lang::Auto, Lang::En, Lang::Es];
 
 const TIMER_ANIM: usize = 1;
 const TIMER_REPEAT: usize = 2;
@@ -80,7 +86,10 @@ enum Group {
     Quality = 3,
     Secs = 4,
     Bitrate = 5,
+    Lang = 6,
 }
+
+const GROUPS: [Group; 7] = [Group::Res, Group::Fps, Group::Codec, Group::Quality, Group::Secs, Group::Bitrate, Group::Lang];
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 enum Tog {
@@ -103,6 +112,8 @@ enum Hit {
     Step(Step, i32),
     /// Zona del valor del stepper (para la rueda del mouse).
     StepValue(Step),
+    /// Campo del atajo: al hacer clic espera la combinacion de teclas.
+    Hotkey,
     Folder,
     Save,
     Cancel,
@@ -138,9 +149,18 @@ struct State {
     pressed: Option<Hit>,
     tracking: bool,
     /// Posicion animada del selector de cada grupo (indice como float; <0 = sin seleccion).
-    seg_pos: [f32; 6],
+    seg_pos: [f32; 7],
     tog_pos: [f32; 3],
     animating: bool,
+    /// Esperando la combinacion del atajo (el atajo global queda suspendido).
+    capturing: bool,
+    /// Tras capturar con Alt, se tragan los key-up para que soltar Alt/F10 no abra el menu
+    /// de sistema.
+    swallow_keyup: bool,
+    /// Error del atajo (combinacion invalida u ocupada por otra app).
+    hotkey_error: Option<String>,
+    /// Se cerro con Guardar (si no, al cerrar se vuelve al idioma activo).
+    saved: bool,
 }
 
 thread_local! {
@@ -154,6 +174,11 @@ fn with<R>(f: impl FnOnce(&mut State) -> R) -> Option<R> {
 /// HWND de la ventana si esta abierta (para IsDialogMessage: Enter / Esc).
 pub fn hwnd() -> Option<HWND> {
     STATE.with(|s| s.try_borrow().ok().and_then(|g| g.as_ref().map(|s| s.hwnd)))
+}
+
+/// Capturando un atajo: el bucle de mensajes no pasa las teclas por IsDialogMessage.
+pub fn capturing() -> bool {
+    STATE.with(|s| s.try_borrow().ok().and_then(|g| g.as_ref().map(|s| s.capturing)).unwrap_or(false))
 }
 
 /// Abre la ventana (o la trae al frente si ya esta abierta). Solo desde el hilo de UI.
@@ -229,14 +254,15 @@ fn source_label(cfg: &Config, monitors: &[MonitorInfo]) -> String {
             match idx {
                 Some(i) => {
                     let m = &monitors[i];
-                    format!("Pantalla {} · {}×{}{}", i + 1, m.width, m.height, if m.primary { " · principal" } else { "" })
+                    let primary = if m.primary { tr(" · principal", " · primary") } else { "" };
+                    format!("{} {} · {}×{}{primary}", tr("Pantalla", "Display"), i + 1, m.width, m.height)
                 }
-                None => "Pantalla principal".to_string(),
+                None => tr("Pantalla principal", "Primary display").to_string(),
             }
         }
         Source::Window => {
             if cfg.window_title.is_empty() {
-                format!("Ventana · {}", cfg.window_exe)
+                format!("{} · {}", tr("Ventana", "Window"), cfg.window_exe)
             } else {
                 format!("{} — {}", cfg.window_title, cfg.window_exe)
             }
@@ -251,10 +277,15 @@ fn selected(st: &State, g: Group) -> Option<usize> {
         Group::Res => st.heights.iter().position(|&h| h == c.output_height),
         Group::Fps => Some(if c.fps == 30 { 0 } else { 1 }),
         Group::Codec => st.codecs.iter().position(|&x| x == c.codec),
-        Group::Quality => QUALITY_PRESETS.iter().position(|p| p.1 == c.bitrate_kbps),
+        Group::Quality => QUALITY_PRESETS.iter().position(|p| p.2 == c.bitrate_kbps),
         Group::Secs => SECONDS.iter().position(|&s| s == c.buffer_seconds),
         Group::Bitrate => st.bitrates.iter().position(|&b| b == c.bitrate_kbps),
+        Group::Lang => LANGS.iter().position(|&l| l == c.language),
     }
+}
+
+fn window_title() -> Vec<u16> {
+    wide(tr("Clipper · Configuración", "Clipper · Settings"))
 }
 
 fn toggle_on(c: &Config, t: Tog) -> bool {
@@ -324,10 +355,11 @@ unsafe fn create() -> windows::core::Result<()> {
     };
 
     let style = WS_OVERLAPPED | WS_CAPTION | WS_SYSMENU | WS_MINIMIZEBOX;
+    let title = window_title();
     let hwnd = CreateWindowExW(
         WINDOW_EX_STYLE(0),
         w!("ClipperSettings"),
-        w!("Clipper · Configuración"),
+        PCWSTR(title.as_ptr()),
         style,
         CW_USEDEFAULT,
         CW_USEDEFAULT,
@@ -357,7 +389,7 @@ unsafe fn create() -> windows::core::Result<()> {
         bitrates.push(live.bitrate_kbps);
         bitrates.sort_unstable();
     }
-    let mut heights: Vec<u32> = HEIGHTS.iter().map(|h| h.0).collect();
+    let mut heights: Vec<u32> = HEIGHTS.to_vec();
     if !heights.contains(&live.output_height) {
         heights.push(live.output_height);
     }
@@ -378,12 +410,16 @@ unsafe fn create() -> windows::core::Result<()> {
         hover: None,
         pressed: None,
         tracking: false,
-        seg_pos: [-1.0; 6],
+        seg_pos: [-1.0; 7],
         tog_pos: [0.0; 3],
         animating: false,
+        capturing: false,
+        swallow_keyup: false,
+        hotkey_error: None,
+        saved: false,
     };
     // Arranca sin animacion: todo en su lugar.
-    for g in [Group::Res, Group::Fps, Group::Codec, Group::Quality, Group::Secs, Group::Bitrate] {
+    for g in GROUPS {
         st.seg_pos[g as usize] = selected(&st, g).map_or(-1.0, |i| i as f32);
     }
     for t in [Tog::Audio, Tog::Mic, Tog::Denoise] {
@@ -501,37 +537,30 @@ unsafe fn paint(st: &mut State) {
 unsafe fn draw(st: &mut State, p: &Painter) {
     let fonts = st.fonts.clone();
     let f = &fonts;
+    let es = i18n::is_es();
 
     // Encabezado: nombre y estado del pipeline en vivo.
     p.text("Clipper", rect(MARGIN, 16.0, 300.0, 32.0), &f.title, C_TEXT, 1.0, LEFT);
     let live = &st.live;
-    let res = if live.output_height == 0 { "nativa".to_string() } else { format!("{}p", live.output_height) };
+    let res = if live.output_height == 0 { tr("nativa", "native").to_string() } else { format!("{}p", live.output_height) };
     let status = format!(
-        "Grabando  ·  {}  ·  {} {} {} fps  ·  últimos {} s",
+        "{}  ·  {}  ·  {} {} {} fps  ·  {} {} s",
+        tr("Grabando", "Recording"),
         source_label(live, &st.monitors),
         live.codec.label(),
         res,
         live.fps,
+        tr("últimos", "last"),
         live.buffer_seconds
     );
     p.circle(MARGIN + 4.0, 59.0, 4.0, C_ACCENT, 1.0);
     p.circle(MARGIN + 4.0, 59.0, 7.0, C_ACCENT, 0.18);
     p.text(&status, rect(MARGIN + 16.0, 50.0, WIN_W - 2.0 * MARGIN - 16.0, 18.0), &f.small, C_DIM, 1.0, LEFT);
 
-    // --- Columna izquierda: Video + Memoria
+    // --- Columna izquierda: Video + General
     let x = MARGIN;
-    let mut y = COLS_Y;
-    let card = section(p, f, "VIDEO", x, y, LEFT_W, 6.0 * ROW_H + 12.0);
-    let rows = ["Fuente", "Resolución", "FPS", "Codec", "Calidad", "Bitrate (Mbps)"];
-    for (i, label) in rows.iter().enumerate() {
-        let ry = card.top + 6.0 + i as f32 * ROW_H;
-        if i > 0 {
-            p.line(card.left + 18.0, ry, card.right - 18.0, ry, 1.0, C_BORDER, 0.7);
-        }
-        p.text(label, rect(card.left + 18.0, ry, LABEL_W - 18.0, ROW_H), &f.body, C_TEXT, 0.92, LEFT);
-    }
-    let cx = card.left + LABEL_W;
-    let cw = card.right - 16.0 - cx;
+    let rows = [tr("Fuente", "Source"), tr("Resolución", "Resolution"), "FPS", "Codec", tr("Calidad", "Quality"), "Bitrate (Mbps)"];
+    let (card, cx, cw) = list_card(p, f, "VIDEO", x, COLS_Y, LEFT_W, &rows);
     let row = |i: usize| card.top + 6.0 + i as f32 * ROW_H + 7.0;
 
     // Fuente (desplegable)
@@ -540,75 +569,78 @@ unsafe fn draw(st: &mut State, p: &Painter) {
     p.fill(r, 8.0, if hov { C_FIELD_HOVER } else { C_FIELD }, 1.0);
     let label = source_label(&st.cfg, &st.monitors);
     p.text(&label, rect(r.left + 12.0, r.top, r.right - r.left - 40.0, 30.0), &f.body, C_TEXT, 1.0, LEFT);
-    let (vx, vy) = (r.right - 18.0, r.top + 15.0);
-    p.line(vx - 4.5, vy - 2.0, vx, vy + 2.5, 1.5, C_DIM, 1.0);
-    p.line(vx, vy + 2.5, vx + 4.5, vy - 2.0, 1.5, C_DIM, 1.0);
+    chevron(p, r.right - 18.0, r.top + 15.0);
     st.hits.push((r, Hit::Source));
 
-    let res_labels: Vec<String> = st
-        .heights
-        .iter()
-        .map(|&h| HEIGHTS.iter().find(|x| x.0 == h).map_or(format!("{h}p"), |x| x.1.to_string()))
-        .collect();
+    let res_labels: Vec<String> =
+        st.heights.iter().map(|&h| if h == 0 { tr("Nativa", "Native").to_string() } else { format!("{h}p") }).collect();
     segmented(st, p, Group::Res, &res_labels, rect(cx, row(1), cw, 30.0));
     segmented(st, p, Group::Fps, &["30".to_string(), "60".to_string()], rect(cx, row(2), 140.0, 30.0));
     let codec_labels: Vec<String> = st.codecs.iter().map(|c| c.label().to_string()).collect();
     segmented(st, p, Group::Codec, &codec_labels, rect(cx, row(3), cw, 30.0));
-    let q_labels: Vec<String> = QUALITY_PRESETS.iter().map(|q| q.0.to_string()).collect();
+    let q_labels: Vec<String> = QUALITY_PRESETS.iter().map(|q| if es { q.0 } else { q.1 }.to_string()).collect();
     segmented(st, p, Group::Quality, &q_labels, rect(cx, row(4), cw, 30.0));
     let b_labels: Vec<String> = st.bitrates.iter().map(|&b| fmt_mbps(b)).collect();
     segmented(st, p, Group::Bitrate, &b_labels, rect(cx, row(5), cw, 30.0));
 
-    // Memoria estimada
-    y = card.bottom + 18.0;
-    let card = section(p, f, "MEMORIA", x, y, LEFT_W, 78.0);
-    let (mean, peak) = st.cfg.estimated_ram_mb();
-    let cap = st.cfg.max_buffer_mb;
-    let over = peak > cap;
-    p.text(&format!("~{mean} MB"), rect(card.left + 18.0, card.top + 10.0, 110.0, 30.0), &f.big, C_TEXT, 1.0, LEFT);
-    let detail = if over {
-        format!("pico ~{peak} MB > tope {cap} MB: el clip puede acortarse")
-    } else {
-        format!("en RAM · pico ~{peak} MB (VBR 2×) · tope {cap} MB")
-    };
-    p.text(&detail, rect(card.left + 124.0, card.top + 10.0, card.right - card.left - 142.0, 30.0), &f.small, if over { C_WARN } else { C_DIM }, 1.0, LEFT);
-    let bar = rect(card.left + 18.0, card.top + 50.0, card.right - card.left - 36.0, 8.0);
-    p.fill(bar, 4.0, C_FIELD, 1.0);
-    let bw = bar.right - bar.left;
-    let frac = |mb: u32| (mb as f32 / cap as f32).clamp(0.0, 1.0) * bw;
-    let accent = if over { C_WARN } else { C_ACCENT };
-    p.fill(rect(bar.left, bar.top, frac(peak).max(8.0), 8.0), 4.0, accent, 0.28);
-    p.fill(rect(bar.left, bar.top, frac(mean).max(8.0), 8.0), 4.0, accent, 1.0);
-
-    // --- Columna derecha: Buffer + Audio
-    let x = RIGHT_X;
-    let card = section(p, f, "BUFFER", x, COLS_Y, RIGHT_W, 3.0 * ROW_H + 12.0);
-    for (i, label) in ["Segundos atrás", "Exacto", "Carpeta"].iter().enumerate() {
-        let ry = card.top + 6.0 + i as f32 * ROW_H;
-        if i > 0 {
-            p.line(card.left + 18.0, ry, card.right - 18.0, ry, 1.0, C_BORDER, 0.7);
-        }
-        p.text(label, rect(card.left + 18.0, ry, LABEL_W - 18.0, ROW_H), &f.body, C_TEXT, 0.92, LEFT);
-    }
-    let cx = card.left + LABEL_W;
-    let cw = card.right - 16.0 - cx;
+    let rows = [tr("Idioma", "Language"), tr("Atajo", "Shortcut"), tr("Carpeta", "Folder")];
+    let (card, cx, cw) = list_card(p, f, "GENERAL", x, card.bottom + 18.0, LEFT_W, &rows);
     let row = |i: usize| card.top + 6.0 + i as f32 * ROW_H + 7.0;
-    let s_labels: Vec<String> = SECONDS.iter().map(|s| format!("{s} s")).collect();
-    segmented(st, p, Group::Secs, &s_labels, rect(cx, row(0), cw, 30.0));
-    stepper(st, p, Step::Secs, &format!("{} s", st.cfg.buffer_seconds), rect(cx, row(1), 130.0, 30.0));
-    p.text("de 5 a 600 s", rect(cx + 142.0, row(1), cw - 142.0, 30.0), &f.small, C_DIM, 1.0, LEFT);
+    let lang_labels = ["Auto".to_string(), "English".to_string(), "Español".to_string()];
+    segmented(st, p, Group::Lang, &lang_labels, rect(cx, row(0), cw, 30.0));
+
+    // Atajo: campo que al hacer clic espera la combinacion.
+    let r = rect(cx, row(1), 168.0, 30.0);
+    let hov = st.hover == Some(Hit::Hotkey);
+    p.fill(r, 8.0, if hov && !st.capturing { C_FIELD_HOVER } else { C_FIELD }, 1.0);
+    let (text, color) = if st.capturing {
+        let held = held_modifiers();
+        if held.is_empty() {
+            (tr("Presiona las teclas…", "Press the keys…").to_string(), C_DIM)
+        } else {
+            (held + " + …", C_TEXT)
+        }
+    } else {
+        (hotkey::display_str(&st.cfg.hotkey), C_TEXT)
+    };
+    p.text(&text, rect(r.left + 12.0, r.top, r.right - r.left - 20.0, 30.0), if st.capturing { &f.body } else { &f.body_sb }, color, 1.0, LEFT);
+    if st.capturing {
+        p.stroke(r, 8.0, C_ACCENT, 1.0);
+    }
+    st.hits.push((r, Hit::Hotkey));
+    let hint = if st.capturing { tr("Esc cancela", "Esc cancels") } else { tr("clic para cambiar", "click to change") };
+    p.text(hint, rect(r.right + 12.0, r.top, cw - (r.right - r.left) - 12.0, 30.0), &f.small, C_FAINT, 1.0, LEFT);
+
     let br = rect(card.right - 16.0 - 84.0, row(2), 84.0, 30.0);
     p.text(&st.cfg.output_dir.to_string_lossy(), rect(cx, row(2), cw - 96.0, 30.0), &f.body, C_TEXT, 0.92, LEFT);
     let hov = st.hover == Some(Hit::Folder);
     p.fill(br, 8.0, if hov { C_FIELD_HOVER } else { C_FIELD }, 1.0);
-    p.text("Cambiar…", br, &f.body, C_TEXT, 1.0, CENTER);
+    p.text(tr("Cambiar…", "Change…"), br, &f.body, C_TEXT, 1.0, CENTER);
     st.hits.push((br, Hit::Folder));
+
+    // --- Columna derecha: Buffer + Audio + Memoria
+    let x = RIGHT_X;
+    let rows = [tr("Segundos atrás", "Seconds back"), tr("Exacto", "Exact")];
+    let (card, cx, cw) = list_card(p, f, "BUFFER", x, COLS_Y, RIGHT_W, &rows);
+    let row = |i: usize| card.top + 6.0 + i as f32 * ROW_H + 7.0;
+    let s_labels: Vec<String> = SECONDS.iter().map(|s| format!("{s} s")).collect();
+    segmented(st, p, Group::Secs, &s_labels, rect(cx, row(0), cw, 30.0));
+    stepper(st, p, Step::Secs, &format!("{} s", st.cfg.buffer_seconds), rect(cx, row(1), 130.0, 30.0));
+    p.text(tr("de 5 a 600 s", "5 to 600 s"), rect(cx + 142.0, row(1), cw - 142.0, 30.0), &f.small, C_DIM, 1.0, LEFT);
 
     let card = section(p, f, "AUDIO", x, card.bottom + 18.0, RIGHT_W, 3.0 * AUDIO_ROW_H + 12.0);
     let items = [
-        (Tog::Audio, "Audio del sistema", "Lo que suena en la PC (salida predeterminada)"),
-        (Tog::Mic, "Micrófono", "Entrada predeterminada, en la misma pista"),
-        (Tog::Denoise, "Supresión de ruido", "RNNoise: clics, teclado y ventilador (~2 % de un núcleo)"),
+        (
+            Tog::Audio,
+            tr("Audio del sistema", "System audio"),
+            tr("Lo que suena en la PC (salida predeterminada)", "Everything playing on the PC (default output)"),
+        ),
+        (Tog::Mic, tr("Micrófono", "Microphone"), tr("Entrada predeterminada, en la misma pista", "Default input, mixed into the same track")),
+        (
+            Tog::Denoise,
+            tr("Supresión de ruido", "Noise suppression"),
+            tr("RNNoise: clics, teclado y ventilador (~2 % de un núcleo)", "RNNoise: clicks, typing and fans (~2% of one core)"),
+        ),
     ];
     for (i, (t, title, sub)) in items.iter().enumerate() {
         let ry = card.top + 6.0 + i as f32 * AUDIO_ROW_H;
@@ -624,14 +656,39 @@ unsafe fn draw(st: &mut State, p: &Painter) {
         toggle(st, p, *t, card.right - 18.0 - 44.0, ry + (AUDIO_ROW_H - 24.0) / 2.0, enabled);
     }
 
+    // Memoria estimada
+    let card = section(p, f, tr("MEMORIA", "MEMORY"), x, card.bottom + 18.0, RIGHT_W, 78.0);
+    let (mean, peak) = st.cfg.estimated_ram_mb();
+    let cap = st.cfg.max_buffer_mb;
+    let over = peak > cap;
+    p.text(&format!("~{mean} MB"), rect(card.left + 18.0, card.top + 10.0, 110.0, 30.0), &f.big, C_TEXT, 1.0, LEFT);
+    let detail = match (over, es) {
+        (true, true) => format!("pico ~{peak} MB > tope {cap} MB: puede acortarse"),
+        (true, false) => format!("peak ~{peak} MB > cap {cap} MB: clips may be cut"),
+        (false, true) => format!("pico ~{peak} MB (VBR 2×) · tope {cap} MB"),
+        (false, false) => format!("peak ~{peak} MB (VBR 2×) · cap {cap} MB"),
+    };
+    p.text(&detail, rect(card.left + 124.0, card.top + 10.0, card.right - card.left - 142.0, 30.0), &f.small, if over { C_WARN } else { C_DIM }, 1.0, LEFT);
+    let bar = rect(card.left + 18.0, card.top + 50.0, card.right - card.left - 36.0, 8.0);
+    p.fill(bar, 4.0, C_FIELD, 1.0);
+    let bw = bar.right - bar.left;
+    let frac = |mb: u32| (mb as f32 / cap as f32).clamp(0.0, 1.0) * bw;
+    let accent = if over { C_WARN } else { C_ACCENT };
+    p.fill(rect(bar.left, bar.top, frac(peak).max(8.0), 8.0), 4.0, accent, 0.28);
+    p.fill(rect(bar.left, bar.top, frac(mean).max(8.0), 8.0), 4.0, accent, 1.0);
+
     // --- Pie: estado de los cambios y botones
     let fy = WIN_H - MARGIN - 36.0;
     let dirty = st.cfg != st.live;
-    if dirty {
+    if let Some(err) = &st.hotkey_error {
         p.circle(MARGIN + 4.0, fy + 18.0, 3.5, C_WARN, 1.0);
-        p.text("Cambios sin aplicar · se aplican al instante, sin reiniciar", rect(MARGIN + 14.0, fy, 420.0, 36.0), &f.small, C_DIM, 1.0, LEFT);
+        p.text(err, rect(MARGIN + 14.0, fy, 560.0, 36.0), &f.small, C_WARN, 1.0, LEFT);
+    } else if dirty {
+        p.circle(MARGIN + 4.0, fy + 18.0, 3.5, C_WARN, 1.0);
+        let t = tr("Cambios sin aplicar · se aplican al instante, sin reiniciar", "Unsaved changes · applied instantly, no restart needed");
+        p.text(t, rect(MARGIN + 14.0, fy, 560.0, 36.0), &f.small, C_DIM, 1.0, LEFT);
     } else {
-        p.text("Enter guarda · Esc cierra", rect(MARGIN, fy, 420.0, 36.0), &f.small, C_FAINT, 1.0, LEFT);
+        p.text(tr("Enter guarda · Esc cierra", "Enter saves · Esc closes"), rect(MARGIN, fy, 560.0, 36.0), &f.small, C_FAINT, 1.0, LEFT);
     }
     let save = rect(WIN_W - MARGIN - 124.0, fy, 124.0, 36.0);
     let cancel = rect(save.left - 12.0 - 112.0, fy, 112.0, 36.0);
@@ -644,17 +701,56 @@ unsafe fn draw(st: &mut State, p: &Painter) {
         C_ACCENT
     };
     p.fill(save, 9.0, c_save, 1.0);
-    p.text("Guardar", save, &f.body_sb, C_ON_ACCENT, 1.0, CENTER);
+    p.text(tr("Guardar", "Save"), save, &f.body_sb, C_ON_ACCENT, 1.0, CENTER);
     if st.hover == Some(Hit::Cancel) {
         p.fill(cancel, 9.0, C_FIELD, 1.0);
     }
     p.stroke(cancel, 9.0, C_BORDER, 1.0);
-    p.text("Cancelar", cancel, &f.body, C_TEXT, 1.0, CENTER);
+    p.text(tr("Cancelar", "Cancel"), cancel, &f.body, C_TEXT, 1.0, CENTER);
     st.hits.push((save, Hit::Save));
     st.hits.push((cancel, Hit::Cancel));
 }
 
-/// Titulo de seccion + tarjeta. Devuelve el rectangulo de la tarjeta.
+/// Tarjeta con filas "etiqueta | control" separadas por lineas. Devuelve la tarjeta y la
+/// columna de los controles (x, ancho).
+unsafe fn list_card(p: &Painter, f: &Fonts, title: &str, x: f32, y: f32, w: f32, rows: &[&str]) -> (D2D_RECT_F, f32, f32) {
+    let card = section(p, f, title, x, y, w, rows.len() as f32 * ROW_H + 12.0);
+    for (i, label) in rows.iter().enumerate() {
+        let ry = card.top + 6.0 + i as f32 * ROW_H;
+        if i > 0 {
+            p.line(card.left + 18.0, ry, card.right - 18.0, ry, 1.0, C_BORDER, 0.7);
+        }
+        p.text(label, rect(card.left + 18.0, ry, LABEL_W - 18.0, ROW_H), &f.body, C_TEXT, 0.92, LEFT);
+    }
+    let cx = card.left + LABEL_W;
+    (card, cx, card.right - 16.0 - cx)
+}
+
+unsafe fn chevron(p: &Painter, x: f32, y: f32) {
+    p.line(x - 4.5, y - 2.0, x, y + 2.5, 1.5, C_DIM, 1.0);
+    p.line(x, y + 2.5, x + 4.5, y - 2.0, 1.5, C_DIM, 1.0);
+}
+
+/// Modificadores apretados ahora ("Ctrl + Alt"), para mostrarlos mientras se captura.
+fn held_modifiers() -> String {
+    let down = |k: u16| unsafe { GetKeyState(k as i32) } < 0;
+    let mut v = Vec::new();
+    if down(VK_CONTROL.0) {
+        v.push("Ctrl");
+    }
+    if down(VK_MENU.0) {
+        v.push("Alt");
+    }
+    if down(VK_SHIFT.0) {
+        v.push("Shift");
+    }
+    if down(VK_LWIN.0) || down(VK_RWIN.0) {
+        v.push("Win");
+    }
+    v.join(" + ")
+}
+
+// Titulo de seccion + tarjeta. Devuelve el rectangulo de la tarjeta.
 unsafe fn section(p: &Painter, f: &Fonts, title: &str, x: f32, y: f32, w: f32, h: f32) -> D2D_RECT_F {
     p.text(title, rect(x + 4.0, y, w, 16.0), &f.caption, C_DIM, 0.85, LEFT);
     let r = rect(x, y + 22.0, w, h);
@@ -734,7 +830,7 @@ unsafe fn kick(st: &mut State) {
 /// Avanza las animaciones; devuelve false cuando todo llego a destino.
 fn step_anim(st: &mut State) -> bool {
     let mut moving = false;
-    for g in [Group::Res, Group::Fps, Group::Codec, Group::Quality, Group::Secs, Group::Bitrate] {
+    for g in GROUPS {
         let target = selected(st, g).map_or(-1.0, |i| i as f32);
         let cur = &mut st.seg_pos[g as usize];
         if target < 0.0 || *cur < 0.0 {
@@ -775,7 +871,21 @@ fn apply_step(c: &mut Config, s: Step, dir: i32, fast: bool) {
 /// Click (o tecla) sobre una zona. Las acciones modales (menu, dialogo) se hacen sin
 /// tener tomado el estado, porque su bucle de mensajes vuelve a entrar en wnd_proc.
 unsafe fn activate(hwnd: HWND, hit: Hit) {
+    // Cualquier clic termina una captura de atajo en curso.
+    let was_capturing = with(|st| st.capturing).unwrap_or(false);
+    if was_capturing {
+        stop_capture();
+    }
     match hit {
+        Hit::Hotkey if !was_capturing => {
+            with(|st| {
+                st.capturing = true;
+                st.hotkey_error = None;
+            });
+            ui::suspend_hotkey(true);
+            let _ = SetFocus(hwnd);
+        }
+        Hit::Hotkey => {}
         Hit::Source => pick_source(hwnd),
         Hit::Folder => browse(hwnd),
         Hit::Save => save_and_close(hwnd),
@@ -789,9 +899,16 @@ unsafe fn activate(hwnd: HWND, hit: Hit) {
                     Group::Res => c.output_height = st.heights.get(i).copied().unwrap_or(0),
                     Group::Fps => c.fps = if i == 0 { 30 } else { 60 },
                     Group::Codec => c.codec = st.codecs.get(i).copied().unwrap_or(Codec::Hevc),
-                    Group::Quality => c.bitrate_kbps = QUALITY_PRESETS[i].1,
+                    Group::Quality => c.bitrate_kbps = QUALITY_PRESETS[i].2,
                     Group::Secs => c.buffer_seconds = SECONDS[i],
                     Group::Bitrate => c.bitrate_kbps = st.bitrates.get(i).copied().unwrap_or(c.bitrate_kbps),
+                    Group::Lang => {
+                        // Vista previa inmediata del idioma en esta ventana.
+                        c.language = LANGS[i];
+                        i18n::set(c.language);
+                        let t = window_title();
+                        let _ = SetWindowTextW(hwnd, PCWSTR(t.as_ptr()));
+                    }
                 }
                 kick(st);
             });
@@ -828,17 +945,18 @@ unsafe fn pick_source(hwnd: HWND) {
         let _ = AppendMenuW(menu, flags, id as usize, PCWSTR(t.as_ptr()));
     };
     // Entradas: monitores (0..) y ventanas (100..).
-    add(0, "Pantallas", MF_STRING | MF_GRAYED);
+    add(0, tr("Pantallas", "Displays"), MF_STRING | MF_GRAYED);
     for (i, m) in monitors.iter().enumerate() {
         let idx = if m.primary { 0 } else { i as u32 + 1 };
         let checked = cfg.source == Source::Monitor && (cfg.monitor == idx || cfg.monitor == i as u32 + 1);
-        let label = format!("Pantalla {}   {}×{}{}", i + 1, m.width, m.height, if m.primary { "   (principal)" } else { "" });
+        let primary = if m.primary { tr("   (principal)", "   (primary)") } else { "" };
+        let label = format!("{} {}   {}×{}{primary}", tr("Pantalla", "Display"), i + 1, m.width, m.height);
         add(MENU_BASE + i as u32, &label, MF_STRING | if checked { MF_CHECKED } else { MF_UNCHECKED });
     }
     let _ = AppendMenuW(menu, MF_SEPARATOR, 0, None);
-    add(0, "Ventanas", MF_STRING | MF_GRAYED);
+    add(0, tr("Ventanas", "Windows"), MF_STRING | MF_GRAYED);
     if windows.is_empty() {
-        add(0, "(no hay ventanas)", MF_STRING | MF_GRAYED);
+        add(0, tr("(no hay ventanas)", "(no windows)"), MF_STRING | MF_GRAYED);
     }
     for (i, wi) in windows.iter().enumerate() {
         let title: String = if wi.title.chars().count() > 60 { wi.title.chars().take(60).collect::<String>() + "…" } else { wi.title.clone() };
@@ -875,7 +993,8 @@ unsafe fn browse(hwnd: HWND) {
     let r = (|| -> windows::core::Result<Option<String>> {
         let dlg: IFileOpenDialog = CoCreateInstance(&FileOpenDialog, None, CLSCTX_INPROC_SERVER)?;
         dlg.SetOptions(dlg.GetOptions()? | FOS_PICKFOLDERS | FOS_FORCEFILESYSTEM | FOS_PATHMUSTEXIST)?;
-        dlg.SetTitle(w!("Carpeta donde guardar los clips"))?;
+        let title = wide(tr("Carpeta donde guardar los clips", "Folder to save clips in"));
+        dlg.SetTitle(PCWSTR(title.as_ptr()))?;
         let cw = wide(&current.to_string_lossy());
         if let Ok(item) = SHCreateItemFromParsingName::<_, _, IShellItem>(PCWSTR(cw.as_ptr()), None) {
             let _ = dlg.SetFolder(&item);
@@ -899,10 +1018,68 @@ unsafe fn browse(hwnd: HWND) {
 }
 
 unsafe fn save_and_close(hwnd: HWND) {
-    if let Some(cfg) = with(|st| st.cfg.clone()) {
-        ui::send(Request::Apply(cfg.sanitized()));
+    if with(|st| st.capturing) == Some(true) {
+        stop_capture();
     }
+    let Some(cfg) = with(|st| st.cfg.clone()) else { return };
+    let cfg = cfg.sanitized();
+    // El atajo se registra aca (hilo de UI): si otra app ya lo tiene, se avisa y no se cierra.
+    if !ui::register_hotkey(&cfg.hotkey) {
+        with(|st| {
+            let label = hotkey::display_str(&st.cfg.hotkey);
+            st.hotkey_error = Some(if i18n::is_es() {
+                format!("{label} ya lo usa otra app (o Windows). Elige otro atajo.")
+            } else {
+                format!("{label} is already used by another app (or Windows). Pick another shortcut.")
+            });
+        });
+        let _ = InvalidateRect(hwnd, None, false);
+        return;
+    }
+    i18n::set(cfg.language);
+    with(|st| st.saved = true);
+    ui::send(Request::Apply(cfg));
     let _ = DestroyWindow(hwnd);
+}
+
+/// Termina la captura del atajo y vuelve a activar el atajo global actual.
+fn stop_capture() {
+    with(|st| {
+        st.capturing = false;
+        st.swallow_keyup = true;
+    });
+    ui::suspend_hotkey(false);
+}
+
+/// Tecla durante la captura del atajo. Devuelve true si la tecla se consumio.
+unsafe fn capture_key(hwnd: HWND, vk: u32) -> bool {
+    if with(|st| st.capturing) != Some(true) {
+        return false;
+    }
+    if vk == VK_ESCAPE.0 as u32 {
+        stop_capture();
+    } else if !hotkey::is_modifier(vk) {
+        let h = Hotkey::from_keydown(vk);
+        if h.is_valid() {
+            with(|st| {
+                st.cfg.hotkey = h.to_config();
+                st.hotkey_error = None;
+            });
+            stop_capture();
+        } else {
+            with(|st| {
+                st.hotkey_error = Some(
+                    tr(
+                        "Combina la tecla con Ctrl, Alt o Win (solas solo valen F1–F24, Pausa y Bloq Despl).",
+                        "Combine the key with Ctrl, Alt or Win (only F1–F24, Pause and Scroll Lock work alone).",
+                    )
+                    .to_string(),
+                )
+            });
+        }
+    }
+    let _ = InvalidateRect(hwnd, None, false);
+    true
 }
 
 // ---------------------------------------------------------------------------------------
@@ -1055,6 +1232,46 @@ unsafe extern "system" fn wnd_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM)
             let _ = InvalidateRect(hwnd, None, false);
             LRESULT(0)
         }
+        WM_KEYDOWN | WM_SYSKEYDOWN => {
+            if capture_key(hwnd, wp.0 as u32) {
+                return LRESULT(0);
+            }
+            if msg == WM_KEYDOWN {
+                // Mientras se mantienen modificadores se redibuja ("Ctrl + …").
+                LRESULT(0)
+            } else {
+                DefWindowProcW(hwnd, msg, wp, lp)
+            }
+        }
+        WM_KEYUP | WM_SYSKEYUP | WM_CHAR | WM_SYSCHAR => {
+            let swallow = with(|st| {
+                if st.capturing {
+                    let _ = InvalidateRect(hwnd, None, false);
+                    return true;
+                }
+                if st.swallow_keyup && (msg == WM_KEYUP || msg == WM_SYSKEYUP) {
+                    // Soltar Alt/F10 despues de capturar no debe abrir el menu de sistema.
+                    if held_modifiers().is_empty() {
+                        st.swallow_keyup = false;
+                    }
+                    return true;
+                }
+                false
+            })
+            .unwrap_or(false);
+            if swallow {
+                LRESULT(0)
+            } else {
+                DefWindowProcW(hwnd, msg, wp, lp)
+            }
+        }
+        WM_KILLFOCUS => {
+            if with(|st| st.capturing) == Some(true) {
+                stop_capture();
+                let _ = InvalidateRect(hwnd, None, false);
+            }
+            LRESULT(0)
+        }
         WM_COMMAND => {
             match wp.0 & 0xffff {
                 ID_OK => save_and_close(hwnd),
@@ -1085,11 +1302,16 @@ unsafe extern "system" fn wnd_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM)
             let _ = KillTimer(hwnd, TIMER_ANIM);
             let _ = KillTimer(hwnd, TIMER_REPEAT);
             // Libera fabricas, render target y fuentes: cerrada no queda nada vivo.
-            STATE.with(|s| {
-                if let Ok(mut g) = s.try_borrow_mut() {
-                    g.take();
+            let st = STATE.with(|s| s.try_borrow_mut().ok().and_then(|mut g| g.take()));
+            if let Some(st) = st {
+                if st.capturing {
+                    ui::suspend_hotkey(false);
                 }
-            });
+                if !st.saved {
+                    // Cancelado: se descarta la vista previa del idioma.
+                    i18n::set(st.live.language);
+                }
+            }
             LRESULT(0)
         }
         _ => DefWindowProcW(hwnd, msg, wp, lp),

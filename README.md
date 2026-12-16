@@ -1,109 +1,168 @@
-# Clipper
+<p align="center">
+  <img src="assets/logo.png" width="112" alt="Clipper logo">
+</p>
 
-Buffer de repetición liviano para Windows. Graba continuamente los últimos N segundos
-de un monitor o de una ventana (video + audio del sistema y/o micrófono) en memoria y, al apretar **Alt+F10**, los guarda
-como MP4 y muestra un aviso en la esquina.
+<h1 align="center">Clipper</h1>
 
-Todo el video se procesa en la GPU, sin pasar los frames por la CPU:
+<p align="center">
+  <b>A lightweight replay buffer for Windows.</b><br>
+  Always recording the last few seconds. One shortcut saves them as an MP4.
+</p>
 
-```
-Windows.Graphics.Capture ──► textura BGRA ──► D3D11 Video Processor (BGRA→NV12, escala)
-        ──► encoder de hardware vía Media Foundation (AMF en AMD) ──► buffer circular en RAM
-WASAPI loopback ─────────────────────────┐
-WASAPI micrófono ──► RNNoise (opcional) ──┴► mezcla 48 kHz ──► AAC (MFT de Windows) ──► buffer
-Alt+F10 ──► snapshot del buffer ──► MP4 (Sink Writer de MF, sin recodificar)
-```
+<p align="center">
+  <a href="https://github.com/Ayastian/clipper/releases/latest"><img src="https://img.shields.io/github/v/release/Ayastian/clipper?color=78c850&label=download" alt="Latest release"></a>
+  <img src="https://img.shields.io/badge/platform-Windows%2010%20%7C%2011-1d1d23" alt="Windows 10 | 11">
+  <a href="LICENSE"><img src="https://img.shields.io/badge/license-MIT-1d1d23" alt="MIT license"></a>
+  <img src="https://img.shields.io/badge/built%20with-AI%20assistance-1d1d23" alt="Built with AI assistance">
+</p>
 
-Hilos: `ui` (bandeja, hotkey, aviso y ventana de configuración, todo en un solo bucle de
-mensajes), `control` (dueño del pipeline: guarda clips y lo reinicia al cambiar la config),
-`video` y `audio`.
+<p align="center">
+  English · <a href="README.es.md">Español</a>
+</p>
 
-El buffer guarda paquetes **ya comprimidos**, así que la RAM es ≈ `bitrate × segundos`
-(30 s a 15 Mbps ≈ 60 MB). El video va en VBR con pico 2×: en escenas muy movidas usa más
-bits (y más RAM, hasta ~120 MB por 30 s) para no perder calidad; `max_buffer_mb` pone el
-tope absoluto. Guardar un clip tarda ~100 ms porque no se recodifica nada.
+<p align="center">
+  <img src="docs/settings-en.png" width="760" alt="Clipper settings window">
+</p>
 
-## Uso
+Clipper keeps the last N seconds of your screen (a monitor or a single window), together with
+system audio and your microphone, in memory. Press **Alt+F10** (or the shortcut you choose) and
+those seconds are written to disk as an MP4 in about 100 ms. It's built for clipping games
+without running a full recording suite in the background.
 
-- `cargo build --release` → `target\release\clipper.exe` (~1,7 MB, sin DLLs externas; el grueso son los pesos
-  del modelo RNNoise). `build.rs` embebe un manifest con Common Controls v6 y el icono.
-- Icono: `assets/clipper.ico` (16–256 px), generado por `python -I assets/make_icon.py` (solo
-  biblioteca estándar). `build.rs` lo convierte a un `.res` y lo pasa al linker, sin `rc.exe`.
-- Al iniciar aparece un ícono en la bandeja:
-  - **Alt+F10** o *Guardar clip*: guarda los últimos N segundos.
-  - Doble clic o *Configuración…*: abre la ventana de configuración.
-  - *Abrir carpeta de clips*.
-- Log: `%APPDATA%\Clipper\clipper.log`.
+## Features
 
-## Ventana de configuración
+- **GPU-only video path.** Windows.Graphics.Capture → D3D11 → hardware encoder (AMD AMF,
+  NVIDIA NVENC, Intel Quick Sync) through Media Foundation. Frames never touch the CPU.
+- **HEVC, H.264 or AV1** (AV1 shows up only when your GPU can encode it), 30/60 fps,
+  native / 1080p / 720p output.
+- **Monitor or window capture.** A captured window can be resized (it's letterboxed) or
+  closed: Clipper keeps the buffer and picks the window up again when it reopens.
+- **System audio + microphone** mixed into one AAC track, each with its own toggle.
+- **RNNoise noise suppression** on the microphone: removes clicks, typing and fan noise for
+  roughly 2 % of one CPU core.
+- **Small footprint.** One ~1.8 MB exe with no runtime dependencies. The buffer stores
+  already-compressed packets, so 30 s at 15 Mbps is about 60 MB of RAM.
+- **Settings applied on the fly**: changes take effect in about 300 ms without restarting the
+  app. The settings window only exists while it's open.
+- **Configurable shortcut** and an **English / Spanish** interface.
 
-Dibujada con Direct2D + DirectWrite (sin controles estándar): tarjetas, controles
-segmentados con selector deslizante, switches animados, steppers y medidor de RAM, en oscuro
-y con la barra de título del mismo color que el fondo. Fábricas, render target y fuentes se
-crean al abrirla y se liberan al cerrarla, así que cerrada no consume nada (las DLL de
-D2D/DWrite quedan mapeadas, sin CPU). Permite elegir:
+## Install
 
-- **Fuente:** monitores y ventanas abiertas (menú desplegable, se actualiza al abrirlo).
-- **Resolución** (nativa / 1080p / 720p), **FPS** (30/60) y **codec** (HEVC / H.264 / AV1;
-  AV1 aparece solo si hay un encoder AV1 de hardware).
-- **Calidad:** Baja 6 / Media 10 / Alta 15 / Muy alta 25 Mbps, y **bitrate** con los valores
-  típicos 6 / 10 / 15 / 20 / 25 / 35 / 50 Mbps (las dos filas se marcan juntas; un valor puesto
-  a mano en el TOML aparece como opción extra).
-- **Segundos atrás** (15/30/60/120 o exacto con el stepper: ± 5 s, Shift = ×5, rueda del
-  mouse, se repite manteniendo apretado) y **carpeta** de salida.
-- **Audio:** sistema, micrófono y supresión de ruido, cada uno con su switch.
-- Muestra la **RAM estimada** del buffer (bitrate medio y pico VBR contra `max_buffer_mb`).
-- Enter guarda, Esc cierra.
+Download from the [latest release](https://github.com/Ayastian/clipper/releases/latest):
 
-## Audio y micrófono
+| File | What it is |
+|---|---|
+| `Clipper-Setup-x.y.z.exe` | Installer (no admin needed). Lets you pick the language, start with Windows and create a desktop shortcut. |
+| `Clipper-x.y.z-portable.zip` | Just the exe. Unzip it anywhere and run it. |
 
-El audio del sistema (loopback) y el micrófono predeterminado se capturan con WASAPI, se
-pasan a estéreo 48 kHz y se **mezclan en una sola pista AAC** (se reproduce en cualquier
-lado). La mezcla avanza al ritmo del reloj, 50 ms detrás: una entrada que no entrega nada
-aporta silencio y, si una acumula de más por deriva de relojes, se descarta lo viejo.
+> [!NOTE]
+> The binaries aren't code-signed yet, so Windows SmartScreen may warn about an
+> "unrecognized app". Click **More info → Run anyway**. You can check the download
+> against `SHA256SUMS.txt` in the release, or build it yourself (see below).
 
-**Supresión de ruido:** RNNoise (crate `nnnoiseless`, Rust puro, mismo modelo que el filtro
-de OBS) sobre el micrófono, en frames de 10 ms. Quita ventilador, clics y tecleo. Cuesta
-~2,5 % de un núcleo; en una prueba sin hablar, el ruido de fondo pasó de −31,7 dB a −69,4 dB.
+### Requirements
 
-Al *Guardar*, la config se aplica **en caliente**: el hilo de control detiene la captura,
-el encoder y el audio, vacía el buffer y vuelve a arrancar (~300 ms) sin cerrar la app. Solo
-escribe el TOML si arranca bien; si falla (ej. un codec no soportado), vuelve a la config
-anterior y lo avisa.
+- Windows 10 version 2004 (build 19041) or later, or Windows 11, 64-bit.
+- A GPU with a hardware video encoder whose driver exposes it to Media Foundation: AMD Radeon
+  (VCN), NVIDIA GeForce GTX 900 series or newer (NVENC), or Intel HD/UHD/Arc (Quick Sync).
+  - HEVC needs a GPU that can encode HEVC (roughly 2016 and newer). If yours can't, choose H.264.
+  - AV1 needs a recent GPU: Radeon RX 7000+, GeForce RTX 40+ or Intel Arc.
+- Clipper has been developed and tested on an AMD Radeon RX 9070 XT. NVIDIA and Intel go
+  through the same Media Foundation path but haven't been tested yet. Reports are welcome.
 
-### Captura de ventana
+## Usage
 
-- La ventana se recuerda por ejecutable y título (`window_exe` / `window_title`); al arrancar
-  se busca la del mismo ejecutable, preferentemente con el mismo título.
-- Si cambia de tamaño, se recrea el frame pool y la imagen se escala al tamaño fijo del
-  encoder (el que tenía al empezar) manteniendo la proporción, con bandas negras.
-- Si se cierra, se sigue grabando el último frame (lo que ya está en el buffer se puede
-  guardar, ej. si el juego se colgó) y cada 2 s se busca de nuevo; al reaparecer se reinicia la
-  captura. Si al iniciar no existe, se graba el monitor principal hasta que aparezca.
+Clipper runs in the system tray.
 
-## Configuración (`%APPDATA%\Clipper\config.toml`)
+- **Alt+F10** (or *Save clip* in the tray menu) saves the last N seconds to the clips folder
+  (by default `Videos\Clipper`). A small notification confirms it.
+- **Double-click** the tray icon, or choose *Settings…*, to change the source, quality,
+  seconds, audio, shortcut, language and folder. **Enter** saves, **Esc** closes.
+- **Shortcut:** click the field and press the combination. Use Ctrl, Alt or Win with any key;
+  F1–F24, Pause and Scroll Lock also work on their own. If another app already owns the
+  combination, Clipper tells you and keeps the old one.
+- Log file: `%APPDATA%\Clipper\clipper.log`.
 
-| Clave | Default | Descripción |
+## Configuration
+
+Everything in the settings window is stored in `%APPDATA%\Clipper\config.toml`, which you can
+also edit by hand (restart Clipper afterwards).
+
+| Key | Default | Description |
 |---|---|---|
-| `buffer_seconds` | 30 | Segundos hacia atrás (5–600) |
-| `fps` | 60 | 30 o 60 |
-| `codec` | `"hevc"` | `"hevc"`, `"h264"` o `"av1"` |
-| `bitrate_kbps` | 15000 | Bitrate medio del video (VBR, pico 2×) |
-| `source` | `"monitor"` | `"monitor"` o `"window"` |
-| `monitor` | 0 | 0 = principal; 1, 2… = monitor N |
-| `window_exe` | `""` | Ejecutable de la ventana a capturar (ej. `"game.exe"`) |
-| `window_title` | `""` | Título de la ventana (desempata si el ejecutable tiene varias) |
-| `output_height` | 0 | 0 = nativa; ej. 1080 para escalar |
+| `buffer_seconds` | 30 | Seconds kept in memory (5–600) |
+| `fps` | 60 | 30 or 60 |
+| `codec` | `"hevc"` | `"hevc"`, `"h264"` or `"av1"` |
+| `bitrate_kbps` | 15000 | Average video bitrate (VBR, 2× peak) |
+| `source` | `"monitor"` | `"monitor"` or `"window"` |
+| `monitor` | 0 | 0 = primary; 1, 2… = monitor N |
+| `window_exe` / `window_title` | `""` | Window to capture, matched by executable, then title |
+| `output_height` | 0 | 0 = native; e.g. 1080 to scale down |
 | `capture_cursor` | true | |
-| `audio` | true | Audio del sistema (salida por defecto) |
-| `microphone` | false | Micrófono predeterminado, mezclado en la misma pista |
-| `mic_noise_suppression` | true | RNNoise sobre el micrófono |
-| `mic_gain` | 1.0 | Volumen del micrófono en la mezcla (0–4) |
-| `audio_bitrate_kbps` | 192 | 96/128/160/192 |
-| `output_dir` | `V:\Videos` | |
-| `max_buffer_mb` | 1024 | Tope de RAM del buffer; si se supera se acorta la ventana |
+| `audio` | true | System audio (default output device) |
+| `microphone` | false | Default microphone, mixed into the same track |
+| `mic_noise_suppression` | true | RNNoise on the microphone |
+| `mic_gain` | 1.0 | Microphone volume in the mix (0–4) |
+| `audio_bitrate_kbps` | 192 | 96 / 128 / 160 / 192 |
+| `output_dir` | `Videos\Clipper` | Where clips are saved |
+| `max_buffer_mb` | 1024 | RAM cap for the buffer. If it's reached, the saved window gets shorter |
+| `hotkey` | `"Alt+F10"` | e.g. `"Ctrl+Shift+F9"`, `"F8"` |
+| `language` | `"auto"` | `"auto"` (installer choice, then Windows language), `"en"` or `"es"` |
 
-## Pendiente
+## How it works
 
-- Elegir dispositivo de micrófono (hoy usa el predeterminado), hotkey configurable, autoarranque.
-- Opción de capturar solo el área cliente de la ventana (hoy incluye la barra de título).
+```
+Windows.Graphics.Capture ─► BGRA texture ─► D3D11 Video Processor (BGRA→NV12, scaling)
+      ─► hardware encoder via Media Foundation ─► ring buffer in RAM (compressed packets)
+WASAPI loopback ──────────────────────────┐
+WASAPI microphone ─► RNNoise (optional) ──┴► 48 kHz mix ─► AAC (Windows MFT) ─► ring buffer
+Shortcut ─► snapshot of the buffer from a keyframe ─► MP4 (MF Sink Writer, no re-encoding)
+```
+
+Threads: `ui` (tray, shortcut, notification and settings window on one message loop),
+`control` (owns the pipeline, saves clips and restarts it when the config changes),
+`video` and `audio`. The video is VBR with a 2× peak, so busy scenes get more bits.
+`max_buffer_mb` is the hard cap. The settings UI is drawn with Direct2D/DirectWrite, and
+everything it creates is released when the window closes.
+
+## Building from source
+
+Requirements: Rust (stable, MSVC toolchain) and the Windows SDK that comes with Visual Studio
+Build Tools.
+
+```powershell
+cargo build --release            # -> target\release\clipper.exe
+```
+
+Installer (needs [Inno Setup 6](https://jrsoftware.org/isinfo.php)):
+
+```powershell
+iscc /DAppVersion=0.1.0 installer\clipper.iss   # -> dist\Clipper-Setup-0.1.0.exe
+```
+
+Releases are built by GitHub Actions when a `v*` tag is pushed (`.github/workflows/release.yml`).
+The icon is generated by `assets/make_icon.py` (standard library only), and `build.rs` embeds
+it together with the Common Controls v6 manifest.
+
+## Built with AI assistance
+
+Clipper is an AI-assisted project. Most of the code was written by Anthropic's Claude (through
+Claude Code), working under my direction: I decided what to build, steered the design,
+tested every change on real hardware (clips are checked with `ffprobe` for decode errors and
+timestamp gaps) and reviewed the results. Commits written this way carry a
+`Co-Authored-By: Claude` trailer.
+
+That's part of why this is open source: you can read exactly what it does. It's still a young
+project, so please [open an issue](https://github.com/Ayastian/clipper/issues) if something
+breaks.
+
+## License
+
+[MIT](LICENSE). Clipper bundles [nnnoiseless](https://github.com/jneem/nnnoiseless) (a Rust
+port of RNNoise, BSD-3-Clause) and Rust crates under MIT/Apache-2.0. Their notices are in
+[THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md). Clipper ships no codecs of its own: it uses
+the encoders already provided by Windows and your GPU driver.
+
+Copyright law for AI-generated code is still unsettled, and in some countries parts of it may
+not be copyrightable at all. The MIT license covers everything that is, and either way you're
+free to use, modify and redistribute the code.

@@ -15,8 +15,8 @@ pub fn save_clip(cfg: &Config, ring: &SharedRing) -> std::result::Result<PathBuf
         .lock()
         .unwrap()
         .snapshot(window)
-        .ok_or_else(|| "el buffer todavia esta vacio".to_string())?;
-    std::fs::create_dir_all(&cfg.output_dir).map_err(|e| format!("no se pudo crear {}: {e}", cfg.output_dir.display()))?;
+        .ok_or_else(|| crate::i18n::tr("el buffer todavía está vacío", "the buffer is still empty").to_string())?;
+    std::fs::create_dir_all(&cfg.output_dir).map_err(|e| format!("{} {}: {e}", crate::i18n::tr("no se pudo crear", "could not create"), cfg.output_dir.display()))?;
     let t = unsafe { GetLocalTime() };
     let name = format!(
         "Clip_{:04}-{:02}-{:02}_{:02}-{:02}-{:02}.mp4",
