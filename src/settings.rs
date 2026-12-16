@@ -1,9 +1,13 @@
-//! Ventana de configuracion: Win32 puro con controles estandar en modo oscuro. Solo existe
-//! mientras esta abierta (se crea al abrirla y se destruye al cerrarla, con sus fuentes y
-//! pinceles), asi que cerrada no cuesta nada. Al guardar manda la config nueva al hilo de
-//! control, que reinicia el pipeline en caliente y escribe el TOML.
+//! Ventana de configuracion dibujada con Direct2D + DirectWrite (sin controles estandar):
+//! tarjetas, controles segmentados con selector deslizante, switches animados, steppers y un
+//! medidor de RAM. Todo (fabricas, render target, fuentes) se crea al abrir y se libera al
+//! cerrar, asi que cerrada no cuesta nada. Al guardar manda la config al hilo de control,
+//! que reinicia el pipeline en caliente y escribe el TOML.
+//!
+//! Es "modo inmediato": cada WM_PAINT dibuja todo y registra las zonas clicables (`hits`);
+//! el mouse se resuelve contra las zonas del ultimo frame.
 
-use crate::capture;
+use crate::capture::{self, MonitorInfo};
 use crate::config::{Codec, Config, Source, QUALITY_PRESETS};
 use crate::pipeline::{self, Request};
 use crate::ui::{self, wide};
@@ -11,74 +15,145 @@ use std::cell::RefCell;
 use std::path::PathBuf;
 use windows::core::{w, PCSTR, PCWSTR};
 use windows::Win32::Foundation::*;
-use windows::Win32::Graphics::Dwm::{DwmSetWindowAttribute, DWMWA_USE_IMMERSIVE_DARK_MODE};
+use windows::Win32::Graphics::Direct2D::Common::*;
+use windows::Win32::Graphics::Direct2D::*;
+use windows::Win32::Graphics::DirectWrite::*;
+use windows::Win32::Graphics::Dwm::{DwmSetWindowAttribute, DWMWA_BORDER_COLOR, DWMWA_CAPTION_COLOR, DWMWA_USE_IMMERSIVE_DARK_MODE};
+use windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT_B8G8R8A8_UNORM;
 use windows::Win32::Graphics::Gdi::*;
 use windows::Win32::System::Com::{CoCreateInstance, CoTaskMemFree, CLSCTX_INPROC_SERVER};
 use windows::Win32::System::LibraryLoader::{GetModuleHandleW, GetProcAddress, LoadLibraryW};
-use windows::Win32::UI::Controls::{SetWindowTheme, BST_CHECKED};
 use windows::Win32::UI::HiDpi::{AdjustWindowRectExForDpi, GetDpiForWindow};
-use windows::Win32::UI::Input::KeyboardAndMouse::{EnableWindow, SetFocus};
+use windows::Win32::UI::Input::KeyboardAndMouse::{ReleaseCapture, SetCapture, TrackMouseEvent, TME_LEAVE, TRACKMOUSEEVENT};
 use windows::Win32::UI::Shell::*;
 use windows::Win32::UI::WindowsAndMessaging::*;
 
-// Colores (COLORREF es 0x00BBGGRR). Mismo fondo que el aviso flotante.
-const BG: COLORREF = COLORREF(0x00201c1c);
-const FIELD_BG: COLORREF = COLORREF(0x002e2a2a);
-const TEXT: COLORREF = COLORREF(0x00ececec);
-const TEXT_DIM: COLORREF = COLORREF(0x00a8a8a8);
-const ACCENT: COLORREF = COLORREF(0x0050c878);
+// ---------------------------------------------------------------------------------------
+// Paleta (0xRRGGBB). Fondo y acento verde iguales al aviso flotante.
 
-const ID_OK: i32 = 1; // IDOK: Enter
-const ID_CANCEL: i32 = 2; // IDCANCEL: Esc
-const ID_SOURCE: i32 = 10;
-const ID_REFRESH: i32 = 11;
-const ID_RES: i32 = 12;
-const ID_FPS: i32 = 13;
-const ID_CODEC: i32 = 14;
-const ID_QUALITY: i32 = 15;
-const ID_KBPS: i32 = 16;
-const ID_SECS: i32 = 17;
-const ID_SECS_EDIT: i32 = 18;
-const ID_AUDIO: i32 = 19;
-const ID_AUDIO_LBL: i32 = 20;
-const ID_DIR: i32 = 21;
-const ID_BROWSE: i32 = 22;
-const ID_RAM: i32 = 23;
-const ID_LABEL: i32 = 50; // etiquetas de la columna izquierda (50..)
-const ID_UNIT: i32 = 70; // "kbps", "s"
+const C_BG: u32 = 0x141418;
+const C_CARD: u32 = 0x1d1d23;
+const C_BORDER: u32 = 0x2a2a33;
+const C_FIELD: u32 = 0x27272f;
+const C_FIELD_HOVER: u32 = 0x31313b;
+const C_THUMB: u32 = 0x40404d;
+const C_TEXT: u32 = 0xf0f0f4;
+const C_DIM: u32 = 0x9d9daa;
+const C_FAINT: u32 = 0x62626e;
+const C_ACCENT: u32 = 0x78c850;
+const C_ACCENT_HOVER: u32 = 0x8ad664;
+const C_ON_ACCENT: u32 = 0x0f1d09;
+const C_WARN: u32 = 0xe8b04a;
+const C_KNOB_OFF: u32 = 0xb4b4c0;
+const C_KNOB_ON: u32 = 0xffffff;
 
-const SS_NOTIFY: u32 = 0x0100;
+// Medidas en DIP (px a 96 dpi).
+const WIN_W: f32 = 884.0;
+const WIN_H: f32 = 578.0;
+const MARGIN: f32 = 24.0;
+const LEFT_W: f32 = 430.0;
+const GAP: f32 = 16.0;
+const RIGHT_X: f32 = MARGIN + LEFT_W + GAP;
+const RIGHT_W: f32 = WIN_W - RIGHT_X - MARGIN;
+const COLS_Y: f32 = 88.0;
+const ROW_H: f32 = 44.0;
+const AUDIO_ROW_H: f32 = 56.0;
+const LABEL_W: f32 = 130.0;
+
 const SECONDS: [u32; 4] = [15, 30, 60, 120];
+/// Bitrates tipicos en kbps (incluyen los de los presets de calidad).
+const BITRATES: [u32; 7] = [6000, 10000, 15000, 20000, 25000, 35000, 50000];
 const HEIGHTS: [(u32, &str); 3] = [(0, "Nativa"), (1080, "1080p"), (720, "720p")];
 
-/// Ancho del cliente en px a 96 dpi.
-const CLIENT_W: i32 = 470;
-const CLIENT_H: i32 = 418;
+const TIMER_ANIM: usize = 1;
+const TIMER_REPEAT: usize = 2;
+const ID_OK: usize = 1; // IDOK: Enter (via IsDialogMessage)
+const ID_CANCEL: usize = 2; // IDCANCEL: Esc
+const MENU_BASE: u32 = 1000;
+const WM_MOUSELEAVE_: u32 = 0x02A3;
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum Group {
+    Res = 0,
+    Fps = 1,
+    Codec = 2,
+    Quality = 3,
+    Secs = 4,
+    Bitrate = 5,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum Tog {
+    Audio = 0,
+    Mic = 1,
+    Denoise = 2,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum Step {
+    Secs,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum Hit {
+    Source,
+    Seg(Group, usize),
+    Toggle(Tog),
+    /// Boton - / + de un stepper.
+    Step(Step, i32),
+    /// Zona del valor del stepper (para la rueda del mouse).
+    StepValue(Step),
+    Folder,
+    Save,
+    Cancel,
+}
 
 #[derive(Clone)]
-enum SrcItem {
-    Monitor(u32),
-    Window { exe: String, title: String },
+struct Fonts {
+    title: IDWriteTextFormat,
+    big: IDWriteTextFormat,
+    body: IDWriteTextFormat,
+    body_sb: IDWriteTextFormat,
+    small: IDWriteTextFormat,
+    caption: IDWriteTextFormat,
+    glyph: IDWriteTextFormat,
 }
 
 struct State {
     hwnd: HWND,
-    sources: Vec<SrcItem>,
+    dpi: f32,
+    d2d: ID2D1Factory,
+    fonts: Fonts,
+    rt: Option<ID2D1HwndRenderTarget>,
+    brush: Option<ID2D1SolidColorBrush>,
+    /// Config en edicion (se parte de la activa; las claves que no se muestran se conservan).
+    cfg: Config,
+    live: Config,
     codecs: Vec<Codec>,
     heights: Vec<u32>,
-    font: HFONT,
-    bg: HBRUSH,
-    field_bg: HBRUSH,
-    output_dir: PathBuf,
+    bitrates: Vec<u32>,
+    monitors: Vec<MonitorInfo>,
+    hits: Vec<(D2D_RECT_F, Hit)>,
+    hover: Option<Hit>,
+    pressed: Option<Hit>,
+    tracking: bool,
+    /// Posicion animada del selector de cada grupo (indice como float; <0 = sin seleccion).
+    seg_pos: [f32; 6],
+    tog_pos: [f32; 3],
+    animating: bool,
 }
 
 thread_local! {
     static STATE: RefCell<Option<State>> = const { RefCell::new(None) };
 }
 
-/// HWND de la ventana si esta abierta (para IsDialogMessage en el bucle de mensajes).
+fn with<R>(f: impl FnOnce(&mut State) -> R) -> Option<R> {
+    STATE.with(|s| s.try_borrow_mut().ok().and_then(|mut g| g.as_mut().map(f)))
+}
+
+/// HWND de la ventana si esta abierta (para IsDialogMessage: Enter / Esc).
 pub fn hwnd() -> Option<HWND> {
-    STATE.with(|s| s.borrow().as_ref().map(|s| s.hwnd))
+    STATE.with(|s| s.try_borrow().ok().and_then(|g| g.as_ref().map(|s| s.hwnd)))
 }
 
 /// Abre la ventana (o la trae al frente si ya esta abierta). Solo desde el hilo de UI.
@@ -98,13 +173,107 @@ pub fn open() {
 }
 
 // ---------------------------------------------------------------------------------------
-// Modo oscuro (API no documentada de uxtheme, la misma que usan Explorer y Notepad++).
+// Helpers
 
-unsafe fn enable_dark_menus_and_scrollbars() {
+fn col(rgb: u32, a: f32) -> D2D1_COLOR_F {
+    D2D1_COLOR_F {
+        r: ((rgb >> 16) & 0xff) as f32 / 255.0,
+        g: ((rgb >> 8) & 0xff) as f32 / 255.0,
+        b: (rgb & 0xff) as f32 / 255.0,
+        a,
+    }
+}
+
+fn mix(a: u32, b: u32, t: f32) -> u32 {
+    let ch = |s: u32| -> u32 {
+        let x = ((a >> s) & 0xff) as f32;
+        let y = ((b >> s) & 0xff) as f32;
+        ((x + (y - x) * t).round() as u32).min(255) << s
+    };
+    ch(16) | ch(8) | ch(0)
+}
+
+fn colorref(rgb: u32) -> u32 {
+    ((rgb & 0xff) << 16) | (rgb & 0xff00) | ((rgb >> 16) & 0xff)
+}
+
+fn rect(x: f32, y: f32, w: f32, h: f32) -> D2D_RECT_F {
+    D2D_RECT_F { left: x, top: y, right: x + w, bottom: y + h }
+}
+
+fn contains(r: &D2D_RECT_F, x: f32, y: f32) -> bool {
+    x >= r.left && x < r.right && y >= r.top && y < r.bottom
+}
+
+fn u16s(s: &str) -> Vec<u16> {
+    s.encode_utf16().collect()
+}
+
+/// "15", o "12,5" si no es entero (en Mbps).
+fn fmt_mbps(k: u32) -> String {
+    if k % 1000 == 0 {
+        (k / 1000).to_string()
+    } else {
+        format!("{},{}", k / 1000, (k % 1000) / 100)
+    }
+}
+
+fn source_label(cfg: &Config, monitors: &[MonitorInfo]) -> String {
+    match cfg.source {
+        Source::Monitor => {
+            let idx = if cfg.monitor == 0 {
+                monitors.iter().position(|m| m.primary)
+            } else {
+                Some(cfg.monitor as usize - 1).filter(|&i| i < monitors.len())
+            };
+            match idx {
+                Some(i) => {
+                    let m = &monitors[i];
+                    format!("Pantalla {} · {}×{}{}", i + 1, m.width, m.height, if m.primary { " · principal" } else { "" })
+                }
+                None => "Pantalla principal".to_string(),
+            }
+        }
+        Source::Window => {
+            if cfg.window_title.is_empty() {
+                format!("Ventana · {}", cfg.window_exe)
+            } else {
+                format!("{} — {}", cfg.window_title, cfg.window_exe)
+            }
+        }
+    }
+}
+
+/// Indice seleccionado de cada grupo segmentado (None = ningun preset coincide).
+fn selected(st: &State, g: Group) -> Option<usize> {
+    let c = &st.cfg;
+    match g {
+        Group::Res => st.heights.iter().position(|&h| h == c.output_height),
+        Group::Fps => Some(if c.fps == 30 { 0 } else { 1 }),
+        Group::Codec => st.codecs.iter().position(|&x| x == c.codec),
+        Group::Quality => QUALITY_PRESETS.iter().position(|p| p.1 == c.bitrate_kbps),
+        Group::Secs => SECONDS.iter().position(|&s| s == c.buffer_seconds),
+        Group::Bitrate => st.bitrates.iter().position(|&b| b == c.bitrate_kbps),
+    }
+}
+
+fn toggle_on(c: &Config, t: Tog) -> bool {
+    match t {
+        Tog::Audio => c.audio,
+        Tog::Mic => c.microphone,
+        Tog::Denoise => c.mic_noise_suppression,
+    }
+}
+
+// ---------------------------------------------------------------------------------------
+// Creacion
+
+unsafe fn allow_dark_menus() {
+    // uxtheme #135 SetPreferredAppMode(ForceDark) y #136 FlushMenuThemes: el menu de fuentes
+    // (y el de la bandeja) salen oscuros.
     type SetPreferredAppMode = unsafe extern "system" fn(i32) -> i32;
     type FlushMenuThemes = unsafe extern "system" fn();
     let Ok(ux) = LoadLibraryW(w!("uxtheme.dll")) else { return };
-    // 135 = SetPreferredAppMode(ForceDark = 2), 136 = FlushMenuThemes
     if let Some(f) = GetProcAddress(ux, PCSTR(135 as *const u8)) {
         let f: SetPreferredAppMode = std::mem::transmute(f);
         f(2);
@@ -115,23 +284,20 @@ unsafe fn enable_dark_menus_and_scrollbars() {
     }
 }
 
-unsafe fn allow_dark_for_window(hwnd: HWND) {
-    type AllowDarkModeForWindow = unsafe extern "system" fn(HWND, BOOL) -> BOOL;
-    if let Ok(ux) = LoadLibraryW(w!("uxtheme.dll")) {
-        // 133 = AllowDarkModeForWindow
-        if let Some(f) = GetProcAddress(ux, PCSTR(133 as *const u8)) {
-            let f: AllowDarkModeForWindow = std::mem::transmute(f);
-            let _ = f(hwnd, true.into());
-        }
-    }
+unsafe fn text_format(dw: &IDWriteFactory, size: f32, weight: DWRITE_FONT_WEIGHT) -> windows::core::Result<IDWriteTextFormat> {
+    let f = dw.CreateTextFormat(w!("Segoe UI"), None, weight, DWRITE_FONT_STYLE_NORMAL, DWRITE_FONT_STRETCH_NORMAL, size, w!("es-es"))?;
+    f.SetParagraphAlignment(DWRITE_PARAGRAPH_ALIGNMENT_CENTER)?;
+    f.SetWordWrapping(DWRITE_WORD_WRAPPING_NO_WRAP)?;
+    let sign = dw.CreateEllipsisTrimmingSign(&f)?;
+    let trim = DWRITE_TRIMMING { granularity: DWRITE_TRIMMING_GRANULARITY_CHARACTER, delimiter: 0, delimiterCount: 0 };
+    f.SetTrimming(&trim, &sign)?;
+    Ok(f)
 }
-
-// ---------------------------------------------------------------------------------------
-// Creacion
 
 unsafe fn create() -> windows::core::Result<()> {
     let hinst: HINSTANCE = GetModuleHandleW(None)?.into();
     let wc = WNDCLASSW {
+        style: CS_HREDRAW | CS_VREDRAW,
         lpfnWndProc: Some(wnd_proc),
         hInstance: hinst,
         lpszClassName: w!("ClipperSettings"),
@@ -140,440 +306,573 @@ unsafe fn create() -> windows::core::Result<()> {
         ..Default::default()
     };
     RegisterClassW(&wc); // falla sin consecuencias si ya estaba registrada
-    enable_dark_menus_and_scrollbars();
+    allow_dark_menus();
+
+    let d2d: ID2D1Factory = D2D1CreateFactory(D2D1_FACTORY_TYPE_SINGLE_THREADED, None)?;
+    let dw: IDWriteFactory = DWriteCreateFactory(DWRITE_FACTORY_TYPE_SHARED)?;
+    let fonts = Fonts {
+        title: text_format(&dw, 22.0, DWRITE_FONT_WEIGHT_SEMI_BOLD)?,
+        big: text_format(&dw, 19.0, DWRITE_FONT_WEIGHT_SEMI_BOLD)?,
+        body: text_format(&dw, 13.5, DWRITE_FONT_WEIGHT_NORMAL)?,
+        body_sb: text_format(&dw, 13.5, DWRITE_FONT_WEIGHT_SEMI_BOLD)?,
+        small: text_format(&dw, 12.0, DWRITE_FONT_WEIGHT_NORMAL)?,
+        caption: text_format(&dw, 11.0, DWRITE_FONT_WEIGHT_SEMI_BOLD)?,
+        glyph: text_format(&dw, 17.0, DWRITE_FONT_WEIGHT_NORMAL)?,
+    };
 
     let style = WS_OVERLAPPED | WS_CAPTION | WS_SYSMENU | WS_MINIMIZEBOX;
     let hwnd = CreateWindowExW(
-        WS_EX_CONTROLPARENT,
+        WINDOW_EX_STYLE(0),
         w!("ClipperSettings"),
-        w!("Clipper - Configuración"),
+        w!("Clipper · Configuración"),
         style,
         CW_USEDEFAULT,
         CW_USEDEFAULT,
-        CLIENT_W,
-        CLIENT_H,
+        WIN_W as i32,
+        WIN_H as i32,
         None,
         None,
         hinst,
         None,
     )?;
+    // Barra de titulo oscura y del mismo color que el fondo: la ventana se ve de una pieza.
     let on: BOOL = true.into();
     let _ = DwmSetWindowAttribute(hwnd, DWMWA_USE_IMMERSIVE_DARK_MODE, &on as *const _ as *const _, 4);
-    allow_dark_for_window(hwnd);
+    let caption = colorref(C_BG);
+    let _ = DwmSetWindowAttribute(hwnd, DWMWA_CAPTION_COLOR, &caption as *const _ as *const _, 4);
+    let border = colorref(C_BORDER);
+    let _ = DwmSetWindowAttribute(hwnd, DWMWA_BORDER_COLOR, &border as *const _ as *const _, 4);
 
-    let cfg = pipeline::current_config();
-    STATE.with(|s| {
-        *s.borrow_mut() = Some(State {
-            hwnd,
-            sources: Vec::new(),
-            codecs: Vec::new(),
-            heights: Vec::new(),
-            font: HFONT::default(),
-            bg: CreateSolidBrush(BG),
-            field_bg: CreateSolidBrush(FIELD_BG),
-            output_dir: cfg.output_dir.clone(),
-        })
-    });
+    let live = pipeline::current_config();
+    let mut codecs = vec![Codec::Hevc, Codec::H264];
+    if live.codec == Codec::Av1 || crate::video::hardware_encoder_available(Codec::Av1) {
+        codecs.push(Codec::Av1);
+    }
+    // Un bitrate fuera de la lista (puesto a mano en el TOML) se ofrece como opcion mas.
+    let mut bitrates = BITRATES.to_vec();
+    if !bitrates.contains(&live.bitrate_kbps) {
+        bitrates.push(live.bitrate_kbps);
+        bitrates.sort_unstable();
+    }
+    let mut heights: Vec<u32> = HEIGHTS.iter().map(|h| h.0).collect();
+    if !heights.contains(&live.output_height) {
+        heights.push(live.output_height);
+    }
+    let mut st = State {
+        hwnd,
+        dpi: GetDpiForWindow(hwnd).max(96) as f32,
+        d2d,
+        fonts,
+        rt: None,
+        brush: None,
+        cfg: live.clone(),
+        live,
+        codecs,
+        heights,
+        bitrates,
+        monitors: capture::list_monitors(),
+        hits: Vec::new(),
+        hover: None,
+        pressed: None,
+        tracking: false,
+        seg_pos: [-1.0; 6],
+        tog_pos: [0.0; 3],
+        animating: false,
+    };
+    // Arranca sin animacion: todo en su lugar.
+    for g in [Group::Res, Group::Fps, Group::Codec, Group::Quality, Group::Secs, Group::Bitrate] {
+        st.seg_pos[g as usize] = selected(&st, g).map_or(-1.0, |i| i as f32);
+    }
+    for t in [Tog::Audio, Tog::Mic, Tog::Denoise] {
+        st.tog_pos[t as usize] = if toggle_on(&st.cfg, t) { 1.0 } else { 0.0 };
+    }
+    let dpi = st.dpi;
+    STATE.with(|s| *s.borrow_mut() = Some(st));
 
-    build_controls(hwnd, hinst);
-    fill(hwnd, &cfg);
-    layout(hwnd);
-
-    // Centrada en el area de trabajo del monitor donde esta el cursor.
+    // Tamaño para que el cliente mida WIN_W x WIN_H DIP, centrada en el monitor del cursor.
+    let mut rc = RECT { left: 0, top: 0, right: (WIN_W * dpi / 96.0) as i32, bottom: (WIN_H * dpi / 96.0) as i32 };
+    let _ = AdjustWindowRectExForDpi(&mut rc, style, false, WINDOW_EX_STYLE(0), dpi as u32);
+    let (ww, wh) = (rc.right - rc.left, rc.bottom - rc.top);
     let mut pt = POINT::default();
     let _ = GetCursorPos(&mut pt);
-    let mon = MonitorFromPoint(pt, MONITOR_DEFAULTTOPRIMARY);
     let mut mi = MONITORINFO { cbSize: std::mem::size_of::<MONITORINFO>() as u32, ..Default::default() };
-    let _ = GetMonitorInfoW(mon, &mut mi);
-    let mut wr = RECT::default();
-    let _ = GetWindowRect(hwnd, &mut wr);
-    let (ww, wh) = (wr.right - wr.left, wr.bottom - wr.top);
+    let _ = GetMonitorInfoW(MonitorFromPoint(pt, MONITOR_DEFAULTTOPRIMARY), &mut mi);
     let wa = mi.rcWork;
     let _ = SetWindowPos(
         hwnd,
         None,
         wa.left + (wa.right - wa.left - ww) / 2,
         wa.top + (wa.bottom - wa.top - wh) / 2,
-        0,
-        0,
-        SWP_NOSIZE | SWP_NOZORDER,
+        ww,
+        wh,
+        SWP_NOZORDER,
     );
-    // Al mover de monitor puede cambiar el dpi (WM_DPICHANGED ya re-hizo el layout).
     let _ = ShowWindow(hwnd, SW_SHOW);
     let _ = SetForegroundWindow(hwnd);
-    if let Ok(c) = GetDlgItem(hwnd, ID_SOURCE) {
-        let _ = SetFocus(c);
-    }
     Ok(())
 }
 
-unsafe fn child(parent: HWND, hinst: HINSTANCE, class: PCWSTR, text: &str, style: u32, id: i32) -> HWND {
-    let t = wide(text);
-    CreateWindowExW(
-        WINDOW_EX_STYLE(0),
-        class,
-        PCWSTR(t.as_ptr()),
-        WINDOW_STYLE(WS_CHILD.0 | WS_VISIBLE.0 | style),
-        0,
-        0,
-        10,
-        10,
-        parent,
-        HMENU(id as isize as *mut _),
-        hinst,
-        None,
-    )
-    .unwrap_or_default()
-}
-
-const LABELS: [&str; 8] = ["Fuente", "Resolución", "FPS", "Codec", "Calidad", "Segundos atrás", "Audio", "Carpeta"];
-
-unsafe fn build_controls(hwnd: HWND, hinst: HINSTANCE) {
-    let combo = (CBS_DROPDOWNLIST as u32) | WS_TABSTOP.0 | WS_VSCROLL.0;
-    let edit = (ES_AUTOHSCROLL as u32) | WS_TABSTOP.0;
-    let num = edit | ES_NUMBER as u32;
-    for (i, l) in LABELS.iter().enumerate() {
-        child(hwnd, hinst, w!("STATIC"), l, 0, ID_LABEL + i as i32);
-    }
-    let cb = |id| child(hwnd, hinst, w!("COMBOBOX"), "", combo, id);
-    let source = cb(ID_SOURCE);
-    child(hwnd, hinst, w!("BUTTON"), "↻", WS_TABSTOP.0 | BS_PUSHBUTTON as u32, ID_REFRESH);
-    cb(ID_RES);
-    cb(ID_FPS);
-    cb(ID_CODEC);
-    cb(ID_QUALITY);
-    child(hwnd, hinst, w!("EDIT"), "", num, ID_KBPS);
-    child(hwnd, hinst, w!("STATIC"), "kbps", 0, ID_UNIT);
-    cb(ID_SECS);
-    child(hwnd, hinst, w!("EDIT"), "", num, ID_SECS_EDIT);
-    child(hwnd, hinst, w!("STATIC"), "s", 0, ID_UNIT + 1);
-    child(hwnd, hinst, w!("BUTTON"), "", WS_TABSTOP.0 | BS_AUTOCHECKBOX as u32, ID_AUDIO);
-    // El texto del checkbox va aparte: con tema oscuro el control ignora el color de texto.
-    child(hwnd, hinst, w!("STATIC"), "Grabar el audio del sistema", SS_NOTIFY, ID_AUDIO_LBL);
-    child(hwnd, hinst, w!("EDIT"), "", edit | ES_READONLY as u32, ID_DIR);
-    child(hwnd, hinst, w!("BUTTON"), "…", WS_TABSTOP.0 | BS_PUSHBUTTON as u32, ID_BROWSE);
-    child(hwnd, hinst, w!("STATIC"), "", 0, ID_RAM);
-    child(hwnd, hinst, w!("BUTTON"), "Guardar", WS_TABSTOP.0 | BS_DEFPUSHBUTTON as u32, ID_OK);
-    child(hwnd, hinst, w!("BUTTON"), "Cancelar", WS_TABSTOP.0 | BS_PUSHBUTTON as u32, ID_CANCEL);
-
-    // Temas oscuros de los controles comunes (Windows 10 1809+).
-    for id in [ID_SOURCE, ID_RES, ID_FPS, ID_CODEC, ID_QUALITY, ID_SECS, ID_KBPS, ID_SECS_EDIT, ID_DIR] {
-        if let Ok(c) = GetDlgItem(hwnd, id) {
-            let _ = SetWindowTheme(c, w!("DarkMode_CFD"), None);
-        }
-    }
-    for id in [ID_REFRESH, ID_AUDIO, ID_BROWSE, ID_OK, ID_CANCEL] {
-        if let Ok(c) = GetDlgItem(hwnd, id) {
-            allow_dark_for_window(c);
-            let _ = SetWindowTheme(c, w!("DarkMode_Explorer"), None);
-        }
-    }
-    let _ = source;
-}
-
 // ---------------------------------------------------------------------------------------
-// Helpers de controles
+// Dibujo
 
-unsafe fn item(hwnd: HWND, id: i32) -> HWND {
-    GetDlgItem(hwnd, id).unwrap_or_default()
+struct Painter<'a> {
+    rt: &'a ID2D1HwndRenderTarget,
+    brush: &'a ID2D1SolidColorBrush,
 }
 
-unsafe fn cb_reset(hwnd: HWND, id: i32) {
-    SendMessageW(item(hwnd, id), CB_RESETCONTENT, WPARAM(0), LPARAM(0));
-}
-
-unsafe fn cb_add(hwnd: HWND, id: i32, text: &str) {
-    let t = wide(text);
-    SendMessageW(item(hwnd, id), CB_ADDSTRING, WPARAM(0), LPARAM(t.as_ptr() as isize));
-}
-
-unsafe fn cb_set(hwnd: HWND, id: i32, idx: usize) {
-    SendMessageW(item(hwnd, id), CB_SETCURSEL, WPARAM(idx), LPARAM(0));
-}
-
-unsafe fn cb_get(hwnd: HWND, id: i32) -> usize {
-    let r = SendMessageW(item(hwnd, id), CB_GETCURSEL, WPARAM(0), LPARAM(0)).0;
-    if r < 0 {
-        0
-    } else {
-        r as usize
-    }
-}
-
-unsafe fn set_text(hwnd: HWND, id: i32, text: &str) {
-    let t = wide(text);
-    let _ = SetWindowTextW(item(hwnd, id), PCWSTR(t.as_ptr()));
-}
-
-unsafe fn get_text(hwnd: HWND, id: i32) -> String {
-    let mut buf = [0u16; 1024];
-    let n = GetWindowTextW(item(hwnd, id), &mut buf);
-    String::from_utf16_lossy(&buf[..n.max(0) as usize])
-}
-
-unsafe fn enable(hwnd: HWND, id: i32, on: bool) {
-    let _ = EnableWindow(item(hwnd, id), on);
-}
-
-fn with_state<R>(f: impl FnOnce(&mut State) -> R) -> Option<R> {
-    STATE.with(|s| s.borrow_mut().as_mut().map(f))
-}
-
-// ---------------------------------------------------------------------------------------
-// Valores
-
-unsafe fn fill_sources(hwnd: HWND, cfg: &Config) {
-    cb_reset(hwnd, ID_SOURCE);
-    let mut sources = Vec::new();
-    let mut sel = 0;
-    for (i, m) in capture::list_monitors().iter().enumerate() {
-        // El principal se guarda como 0 para que no dependa del orden de enumeracion.
-        let idx = if m.primary { 0 } else { i as u32 + 1 };
-        let label = format!(
-            "Pantalla {}: {}×{}{}",
-            i + 1,
-            m.width,
-            m.height,
-            if m.primary { " (principal)" } else { "" }
-        );
-        if cfg.source == Source::Monitor && (cfg.monitor == idx || cfg.monitor == i as u32 + 1) {
-            sel = sources.len();
-        }
-        cb_add(hwnd, ID_SOURCE, &label);
-        sources.push(SrcItem::Monitor(idx));
-    }
-    let windows = capture::list_windows();
-    // Ventana configurada: la del mismo ejecutable y titulo; si no, la primera del ejecutable.
-    let (mut win_sel, mut exact) = (None, false);
-    for wi in &windows {
-        let title: String = if wi.title.chars().count() > 70 { wi.title.chars().take(70).collect::<String>() + "…" } else { wi.title.clone() };
-        cb_add(hwnd, ID_SOURCE, &format!("Ventana: {} [{}]", title, wi.exe));
-        if cfg.source == Source::Window && wi.exe.eq_ignore_ascii_case(&cfg.window_exe) && !exact {
-            exact = wi.title == cfg.window_title;
-            if exact || win_sel.is_none() {
-                win_sel = Some(sources.len());
-            }
-        }
-        sources.push(SrcItem::Window { exe: wi.exe.clone(), title: wi.title.clone() });
-    }
-    if let Some(i) = win_sel {
-        sel = i;
-    }
-    if cfg.source == Source::Window && !windows.iter().any(|w| w.exe.eq_ignore_ascii_case(&cfg.window_exe)) {
-        // La ventana configurada no esta abierta: se ofrece igual para no perder la eleccion.
-        cb_add(hwnd, ID_SOURCE, &format!("Ventana: {} [{}] (no abierta)", cfg.window_title, cfg.window_exe));
-        sel = sources.len();
-        sources.push(SrcItem::Window { exe: cfg.window_exe.clone(), title: cfg.window_title.clone() });
-    }
-    cb_set(hwnd, ID_SOURCE, sel);
-    let dpi = GetDpiForWindow(hwnd).max(96);
-    SendMessageW(item(hwnd, ID_SOURCE), CB_SETDROPPEDWIDTH, WPARAM((560 * dpi / 96) as usize), LPARAM(0));
-    with_state(|s| s.sources = sources);
-}
-
-unsafe fn fill(hwnd: HWND, cfg: &Config) {
-    fill_sources(hwnd, cfg);
-
-    let mut heights: Vec<u32> = HEIGHTS.iter().map(|h| h.0).collect();
-    for (_, l) in HEIGHTS {
-        cb_add(hwnd, ID_RES, l);
-    }
-    if !heights.contains(&cfg.output_height) {
-        cb_add(hwnd, ID_RES, &format!("{}p", cfg.output_height));
-        heights.push(cfg.output_height);
-    }
-    cb_set(hwnd, ID_RES, heights.iter().position(|&h| h == cfg.output_height).unwrap_or(0));
-    with_state(|s| s.heights = heights);
-
-    cb_add(hwnd, ID_FPS, "30");
-    cb_add(hwnd, ID_FPS, "60");
-    cb_set(hwnd, ID_FPS, if cfg.fps == 30 { 0 } else { 1 });
-
-    let mut codecs = vec![Codec::Hevc, Codec::H264];
-    if cfg.codec == Codec::Av1 || crate::video::hardware_encoder_available(Codec::Av1) {
-        codecs.push(Codec::Av1);
-    }
-    for c in &codecs {
-        cb_add(hwnd, ID_CODEC, c.label());
-    }
-    cb_set(hwnd, ID_CODEC, codecs.iter().position(|&c| c == cfg.codec).unwrap_or(0));
-    with_state(|s| s.codecs = codecs);
-
-    for (name, kbps) in QUALITY_PRESETS {
-        cb_add(hwnd, ID_QUALITY, &format!("{name} ({} Mbps)", kbps / 1000));
-    }
-    cb_add(hwnd, ID_QUALITY, "Personalizado (avanzado)");
-    let q = QUALITY_PRESETS.iter().position(|p| p.1 == cfg.bitrate_kbps).unwrap_or(QUALITY_PRESETS.len());
-    cb_set(hwnd, ID_QUALITY, q);
-    set_text(hwnd, ID_KBPS, &cfg.bitrate_kbps.to_string());
-
-    for s in SECONDS {
-        cb_add(hwnd, ID_SECS, &format!("{s} s"));
-    }
-    cb_add(hwnd, ID_SECS, "Personalizado");
-    cb_set(hwnd, ID_SECS, SECONDS.iter().position(|&s| s == cfg.buffer_seconds).unwrap_or(SECONDS.len()));
-    set_text(hwnd, ID_SECS_EDIT, &cfg.buffer_seconds.to_string());
-
-    SendMessageW(item(hwnd, ID_AUDIO), BM_SETCHECK, WPARAM(if cfg.audio { BST_CHECKED.0 as usize } else { 0 }), LPARAM(0));
-    set_text(hwnd, ID_DIR, &cfg.output_dir.to_string_lossy());
-    sync(hwnd);
-}
-
-/// Habilita los campos "personalizado" y recalcula la RAM estimada.
-unsafe fn sync(hwnd: HWND) {
-    let custom_q = cb_get(hwnd, ID_QUALITY) >= QUALITY_PRESETS.len();
-    if !custom_q {
-        let kbps = QUALITY_PRESETS[cb_get(hwnd, ID_QUALITY)].1.to_string();
-        if get_text(hwnd, ID_KBPS) != kbps {
-            set_text(hwnd, ID_KBPS, &kbps);
+impl Painter<'_> {
+    unsafe fn fill(&self, r: D2D_RECT_F, radius: f32, c: u32, a: f32) {
+        self.brush.SetColor(&col(c, a));
+        if radius > 0.0 {
+            self.rt.FillRoundedRectangle(&D2D1_ROUNDED_RECT { rect: r, radiusX: radius, radiusY: radius }, self.brush);
+        } else {
+            self.rt.FillRectangle(&r, self.brush);
         }
     }
-    enable(hwnd, ID_KBPS, custom_q);
-    let custom_s = cb_get(hwnd, ID_SECS) >= SECONDS.len();
-    if !custom_s {
-        let secs = SECONDS[cb_get(hwnd, ID_SECS)].to_string();
-        if get_text(hwnd, ID_SECS_EDIT) != secs {
-            set_text(hwnd, ID_SECS_EDIT, &secs);
-        }
-    }
-    enable(hwnd, ID_SECS_EDIT, custom_s);
 
-    let text = match read(hwnd) {
-        Ok(cfg) => {
-            let (mean, peak) = cfg.estimated_ram_mb();
-            let mut t = format!("RAM estimada: ~{mean} MB (hasta ~{peak} MB en escenas con mucho movimiento)");
-            if peak > cfg.max_buffer_mb {
-                t += &format!("\nTope max_buffer_mb = {} MB: si se llega, el clip sale más corto.", cfg.max_buffer_mb);
-            }
-            t
-        }
-        Err(e) => e,
-    };
-    set_text(hwnd, ID_RAM, &text);
+    unsafe fn stroke(&self, r: D2D_RECT_F, radius: f32, c: u32, a: f32) {
+        self.brush.SetColor(&col(c, a));
+        let r = D2D_RECT_F { left: r.left + 0.5, top: r.top + 0.5, right: r.right - 0.5, bottom: r.bottom - 0.5 };
+        self.rt.DrawRoundedRectangle(&D2D1_ROUNDED_RECT { rect: r, radiusX: radius, radiusY: radius }, self.brush, 1.0, None);
+    }
+
+    unsafe fn circle(&self, x: f32, y: f32, r: f32, c: u32, a: f32) {
+        self.brush.SetColor(&col(c, a));
+        self.rt.FillEllipse(&D2D1_ELLIPSE { point: D2D_POINT_2F { x, y }, radiusX: r, radiusY: r }, self.brush);
+    }
+
+    unsafe fn line(&self, x0: f32, y0: f32, x1: f32, y1: f32, w: f32, c: u32, a: f32) {
+        self.brush.SetColor(&col(c, a));
+        self.rt.DrawLine(D2D_POINT_2F { x: x0, y: y0 }, D2D_POINT_2F { x: x1, y: y1 }, self.brush, w, None);
+    }
+
+    unsafe fn text(&self, s: &str, r: D2D_RECT_F, f: &IDWriteTextFormat, c: u32, a: f32, align: DWRITE_TEXT_ALIGNMENT) {
+        let _ = f.SetTextAlignment(align);
+        self.brush.SetColor(&col(c, a));
+        self.rt.DrawText(&u16s(s), f, &r, self.brush, D2D1_DRAW_TEXT_OPTIONS_CLIP, DWRITE_MEASURING_MODE_NATURAL);
+    }
 }
 
-/// Arma la config a partir de los controles (sobre la config activa, para conservar las
-/// claves que la ventana no muestra).
-unsafe fn read(hwnd: HWND) -> Result<Config, String> {
-    let mut cfg = pipeline::current_config();
-    let (sources, codecs, heights, dir) =
-        with_state(|s| (s.sources.clone(), s.codecs.clone(), s.heights.clone(), s.output_dir.clone())).ok_or("sin estado")?;
-    match sources.get(cb_get(hwnd, ID_SOURCE)) {
-        Some(SrcItem::Monitor(i)) => {
-            cfg.source = Source::Monitor;
-            cfg.monitor = *i;
+const LEFT: DWRITE_TEXT_ALIGNMENT = DWRITE_TEXT_ALIGNMENT_LEADING;
+const CENTER: DWRITE_TEXT_ALIGNMENT = DWRITE_TEXT_ALIGNMENT_CENTER;
+
+unsafe fn paint(st: &mut State) {
+    if st.rt.is_none() {
+        let mut rc = RECT::default();
+        let _ = GetClientRect(st.hwnd, &mut rc);
+        let props = D2D1_RENDER_TARGET_PROPERTIES {
+            r#type: D2D1_RENDER_TARGET_TYPE_DEFAULT,
+            pixelFormat: D2D1_PIXEL_FORMAT { format: DXGI_FORMAT_B8G8R8A8_UNORM, alphaMode: D2D1_ALPHA_MODE_PREMULTIPLIED },
+            dpiX: 0.0,
+            dpiY: 0.0,
+            usage: D2D1_RENDER_TARGET_USAGE_NONE,
+            minLevel: D2D1_FEATURE_LEVEL_DEFAULT,
+        };
+        let hp = D2D1_HWND_RENDER_TARGET_PROPERTIES {
+            hwnd: st.hwnd,
+            pixelSize: D2D_SIZE_U { width: rc.right as u32, height: rc.bottom as u32 },
+            presentOptions: D2D1_PRESENT_OPTIONS_NONE,
+        };
+        let Ok(rt) = st.d2d.CreateHwndRenderTarget(&props, &hp) else { return };
+        rt.SetDpi(st.dpi, st.dpi);
+        rt.SetTextAntialiasMode(D2D1_TEXT_ANTIALIAS_MODE_CLEARTYPE);
+        let Ok(brush) = rt.CreateSolidColorBrush(&col(C_TEXT, 1.0), None) else { return };
+        st.rt = Some(rt);
+        st.brush = Some(brush);
+    }
+    let rt = st.rt.clone().unwrap();
+    let brush = st.brush.clone().unwrap();
+    let p = Painter { rt: &rt, brush: &brush };
+    rt.BeginDraw();
+    rt.Clear(Some(&col(C_BG, 1.0)));
+    st.hits.clear();
+    draw(st, &p);
+    if let Err(e) = rt.EndDraw(None, None) {
+        if e.code() == D2DERR_RECREATE_TARGET {
+            st.rt = None;
+            st.brush = None;
         }
-        Some(SrcItem::Window { exe, title }) => {
-            cfg.source = Source::Window;
-            cfg.window_exe = exe.clone();
-            cfg.window_title = title.clone();
-        }
-        None => {}
     }
-    cfg.output_height = heights.get(cb_get(hwnd, ID_RES)).copied().unwrap_or(0);
-    cfg.fps = if cb_get(hwnd, ID_FPS) == 0 { 30 } else { 60 };
-    cfg.codec = codecs.get(cb_get(hwnd, ID_CODEC)).copied().unwrap_or(Codec::Hevc);
-    let kbps: u32 = get_text(hwnd, ID_KBPS).trim().parse().map_err(|_| "Bitrate inválido".to_string())?;
-    if !(1000..=150_000).contains(&kbps) {
-        return Err("El bitrate tiene que estar entre 1000 y 150000 kbps".into());
-    }
-    cfg.bitrate_kbps = kbps;
-    let secs: u32 = get_text(hwnd, ID_SECS_EDIT).trim().parse().map_err(|_| "Segundos inválidos".to_string())?;
-    if !(5..=600).contains(&secs) {
-        return Err("Los segundos tienen que estar entre 5 y 600".into());
-    }
-    cfg.buffer_seconds = secs;
-    cfg.audio = SendMessageW(item(hwnd, ID_AUDIO), BM_GETCHECK, WPARAM(0), LPARAM(0)).0 == BST_CHECKED.0 as isize;
-    cfg.output_dir = dir;
-    Ok(cfg)
 }
 
-// ---------------------------------------------------------------------------------------
-// Layout (en px a 96 dpi, escalado al dpi del monitor)
+unsafe fn draw(st: &mut State, p: &Painter) {
+    let fonts = st.fonts.clone();
+    let f = &fonts;
 
-unsafe fn layout(hwnd: HWND) {
-    let dpi = GetDpiForWindow(hwnd).max(96) as i32;
-    let s = |v: i32| v * dpi / 96;
-
-    let font = CreateFontW(
-        -(9 * dpi / 72),
-        0,
-        0,
-        0,
-        FW_NORMAL.0 as i32,
-        0,
-        0,
-        0,
-        DEFAULT_CHARSET.0 as u32,
-        OUT_DEFAULT_PRECIS.0 as u32,
-        CLIP_DEFAULT_PRECIS.0 as u32,
-        CLEARTYPE_QUALITY.0 as u32,
-        0,
-        w!("Segoe UI"),
+    // Encabezado: nombre y estado del pipeline en vivo.
+    p.text("Clipper", rect(MARGIN, 16.0, 300.0, 32.0), &f.title, C_TEXT, 1.0, LEFT);
+    let live = &st.live;
+    let res = if live.output_height == 0 { "nativa".to_string() } else { format!("{}p", live.output_height) };
+    let status = format!(
+        "Grabando  ·  {}  ·  {} {} {} fps  ·  últimos {} s",
+        source_label(live, &st.monitors),
+        live.codec.label(),
+        res,
+        live.fps,
+        live.buffer_seconds
     );
-    let old = with_state(|st| std::mem::replace(&mut st.font, font)).unwrap_or_default();
+    p.circle(MARGIN + 4.0, 59.0, 4.0, C_ACCENT, 1.0);
+    p.circle(MARGIN + 4.0, 59.0, 7.0, C_ACCENT, 0.18);
+    p.text(&status, rect(MARGIN + 16.0, 50.0, WIN_W - 2.0 * MARGIN - 16.0, 18.0), &f.small, C_DIM, 1.0, LEFT);
 
-    let place = |id: i32, x: i32, y: i32, w: i32, h: i32| {
-        let c = item(hwnd, id);
-        let _ = SetWindowPos(c, None, s(x), s(y), s(w), s(h), SWP_NOZORDER | SWP_NOACTIVATE);
-        SendMessageW(c, WM_SETFONT, WPARAM(font.0 as usize), LPARAM(1));
+    // --- Columna izquierda: Video + Memoria
+    let x = MARGIN;
+    let mut y = COLS_Y;
+    let card = section(p, f, "VIDEO", x, y, LEFT_W, 6.0 * ROW_H + 12.0);
+    let rows = ["Fuente", "Resolución", "FPS", "Codec", "Calidad", "Bitrate (Mbps)"];
+    for (i, label) in rows.iter().enumerate() {
+        let ry = card.top + 6.0 + i as f32 * ROW_H;
+        if i > 0 {
+            p.line(card.left + 18.0, ry, card.right - 18.0, ry, 1.0, C_BORDER, 0.7);
+        }
+        p.text(label, rect(card.left + 18.0, ry, LABEL_W - 18.0, ROW_H), &f.body, C_TEXT, 0.92, LEFT);
+    }
+    let cx = card.left + LABEL_W;
+    let cw = card.right - 16.0 - cx;
+    let row = |i: usize| card.top + 6.0 + i as f32 * ROW_H + 7.0;
+
+    // Fuente (desplegable)
+    let r = rect(cx, row(0), cw, 30.0);
+    let hov = st.hover == Some(Hit::Source);
+    p.fill(r, 8.0, if hov { C_FIELD_HOVER } else { C_FIELD }, 1.0);
+    let label = source_label(&st.cfg, &st.monitors);
+    p.text(&label, rect(r.left + 12.0, r.top, r.right - r.left - 40.0, 30.0), &f.body, C_TEXT, 1.0, LEFT);
+    let (vx, vy) = (r.right - 18.0, r.top + 15.0);
+    p.line(vx - 4.5, vy - 2.0, vx, vy + 2.5, 1.5, C_DIM, 1.0);
+    p.line(vx, vy + 2.5, vx + 4.5, vy - 2.0, 1.5, C_DIM, 1.0);
+    st.hits.push((r, Hit::Source));
+
+    let res_labels: Vec<String> = st
+        .heights
+        .iter()
+        .map(|&h| HEIGHTS.iter().find(|x| x.0 == h).map_or(format!("{h}p"), |x| x.1.to_string()))
+        .collect();
+    segmented(st, p, Group::Res, &res_labels, rect(cx, row(1), cw, 30.0));
+    segmented(st, p, Group::Fps, &["30".to_string(), "60".to_string()], rect(cx, row(2), 140.0, 30.0));
+    let codec_labels: Vec<String> = st.codecs.iter().map(|c| c.label().to_string()).collect();
+    segmented(st, p, Group::Codec, &codec_labels, rect(cx, row(3), cw, 30.0));
+    let q_labels: Vec<String> = QUALITY_PRESETS.iter().map(|q| q.0.to_string()).collect();
+    segmented(st, p, Group::Quality, &q_labels, rect(cx, row(4), cw, 30.0));
+    let b_labels: Vec<String> = st.bitrates.iter().map(|&b| fmt_mbps(b)).collect();
+    segmented(st, p, Group::Bitrate, &b_labels, rect(cx, row(5), cw, 30.0));
+
+    // Memoria estimada
+    y = card.bottom + 18.0;
+    let card = section(p, f, "MEMORIA", x, y, LEFT_W, 78.0);
+    let (mean, peak) = st.cfg.estimated_ram_mb();
+    let cap = st.cfg.max_buffer_mb;
+    let over = peak > cap;
+    p.text(&format!("~{mean} MB"), rect(card.left + 18.0, card.top + 10.0, 110.0, 30.0), &f.big, C_TEXT, 1.0, LEFT);
+    let detail = if over {
+        format!("pico ~{peak} MB > tope {cap} MB: el clip puede acortarse")
+    } else {
+        format!("en RAM · pico ~{peak} MB (VBR 2×) · tope {cap} MB")
     };
-    let (lx, lw, cx, row, pad) = (18, 110, 132, 38, 18);
-    let cw = CLIENT_W - cx - pad; // ancho de la columna de controles
-    let label_dy = 4; // centra la etiqueta con un combo de 24 px
-    let mut y = 18;
-    for i in 0..LABELS.len() as i32 {
-        place(ID_LABEL + i, lx, y + row * i + label_dy, lw, 20);
-    }
-    place(ID_SOURCE, cx, y, cw - 36, 300);
-    place(ID_REFRESH, cx + cw - 30, y - 1, 30, 26);
-    y += row;
-    place(ID_RES, cx, y, 150, 200);
-    y += row;
-    place(ID_FPS, cx, y, 150, 200);
-    y += row;
-    place(ID_CODEC, cx, y, 150, 200);
-    y += row;
-    place(ID_QUALITY, cx, y, 190, 200);
-    place(ID_KBPS, cx + 200, y + 1, 76, 22);
-    place(ID_UNIT, cx + 282, y + label_dy, 40, 20);
-    y += row;
-    place(ID_SECS, cx, y, 190, 200);
-    place(ID_SECS_EDIT, cx + 200, y + 1, 76, 22);
-    place(ID_UNIT + 1, cx + 282, y + label_dy, 20, 20);
-    y += row;
-    place(ID_AUDIO, cx, y + 3, 18, 18);
-    place(ID_AUDIO_LBL, cx + 24, y + label_dy, 240, 20);
-    y += row;
-    place(ID_DIR, cx, y + 1, cw - 36, 22);
-    place(ID_BROWSE, cx + cw - 30, y - 1, 30, 26);
-    y += row + 4;
-    place(ID_RAM, lx, y, CLIENT_W - lx - pad, 40);
-    let by = CLIENT_H - 18 - 30;
-    place(ID_CANCEL, CLIENT_W - pad - 100, by, 100, 30);
-    place(ID_OK, CLIENT_W - pad - 100 - 10 - 100, by, 100, 30);
+    p.text(&detail, rect(card.left + 124.0, card.top + 10.0, card.right - card.left - 142.0, 30.0), &f.small, if over { C_WARN } else { C_DIM }, 1.0, LEFT);
+    let bar = rect(card.left + 18.0, card.top + 50.0, card.right - card.left - 36.0, 8.0);
+    p.fill(bar, 4.0, C_FIELD, 1.0);
+    let bw = bar.right - bar.left;
+    let frac = |mb: u32| (mb as f32 / cap as f32).clamp(0.0, 1.0) * bw;
+    let accent = if over { C_WARN } else { C_ACCENT };
+    p.fill(rect(bar.left, bar.top, frac(peak).max(8.0), 8.0), 4.0, accent, 0.28);
+    p.fill(rect(bar.left, bar.top, frac(mean).max(8.0), 8.0), 4.0, accent, 1.0);
 
-    // Tamaño de la ventana para que el cliente mida CLIENT_W x CLIENT_H al dpi actual.
-    let mut rc = RECT { left: 0, top: 0, right: s(CLIENT_W), bottom: s(CLIENT_H) };
-    let style = WINDOW_STYLE(GetWindowLongW(hwnd, GWL_STYLE) as u32);
-    let _ = AdjustWindowRectExForDpi(&mut rc, style, false, WS_EX_CONTROLPARENT, dpi as u32);
-    let _ = SetWindowPos(hwnd, None, 0, 0, rc.right - rc.left, rc.bottom - rc.top, SWP_NOMOVE | SWP_NOZORDER | SWP_NOACTIVATE);
-
-    if !old.is_invalid() {
-        let _ = DeleteObject(old);
+    // --- Columna derecha: Buffer + Audio
+    let x = RIGHT_X;
+    let card = section(p, f, "BUFFER", x, COLS_Y, RIGHT_W, 3.0 * ROW_H + 12.0);
+    for (i, label) in ["Segundos atrás", "Exacto", "Carpeta"].iter().enumerate() {
+        let ry = card.top + 6.0 + i as f32 * ROW_H;
+        if i > 0 {
+            p.line(card.left + 18.0, ry, card.right - 18.0, ry, 1.0, C_BORDER, 0.7);
+        }
+        p.text(label, rect(card.left + 18.0, ry, LABEL_W - 18.0, ROW_H), &f.body, C_TEXT, 0.92, LEFT);
     }
-    let _ = InvalidateRect(hwnd, None, true);
+    let cx = card.left + LABEL_W;
+    let cw = card.right - 16.0 - cx;
+    let row = |i: usize| card.top + 6.0 + i as f32 * ROW_H + 7.0;
+    let s_labels: Vec<String> = SECONDS.iter().map(|s| format!("{s} s")).collect();
+    segmented(st, p, Group::Secs, &s_labels, rect(cx, row(0), cw, 30.0));
+    stepper(st, p, Step::Secs, &format!("{} s", st.cfg.buffer_seconds), rect(cx, row(1), 130.0, 30.0));
+    p.text("de 5 a 600 s", rect(cx + 142.0, row(1), cw - 142.0, 30.0), &f.small, C_DIM, 1.0, LEFT);
+    let br = rect(card.right - 16.0 - 84.0, row(2), 84.0, 30.0);
+    p.text(&st.cfg.output_dir.to_string_lossy(), rect(cx, row(2), cw - 96.0, 30.0), &f.body, C_TEXT, 0.92, LEFT);
+    let hov = st.hover == Some(Hit::Folder);
+    p.fill(br, 8.0, if hov { C_FIELD_HOVER } else { C_FIELD }, 1.0);
+    p.text("Cambiar…", br, &f.body, C_TEXT, 1.0, CENTER);
+    st.hits.push((br, Hit::Folder));
+
+    let card = section(p, f, "AUDIO", x, card.bottom + 18.0, RIGHT_W, 3.0 * AUDIO_ROW_H + 12.0);
+    let items = [
+        (Tog::Audio, "Audio del sistema", "Lo que suena en la PC (salida predeterminada)"),
+        (Tog::Mic, "Micrófono", "Entrada predeterminada, en la misma pista"),
+        (Tog::Denoise, "Supresión de ruido", "RNNoise: clics, teclado y ventilador (~2 % de un núcleo)"),
+    ];
+    for (i, (t, title, sub)) in items.iter().enumerate() {
+        let ry = card.top + 6.0 + i as f32 * AUDIO_ROW_H;
+        if i > 0 {
+            p.line(card.left + 18.0, ry, card.right - 18.0, ry, 1.0, C_BORDER, 0.7);
+        }
+        let enabled = *t != Tog::Denoise || st.cfg.microphone;
+        let a = if enabled { 1.0 } else { 0.4 };
+        let tx = card.left + 18.0;
+        let tw = card.right - card.left - 18.0 - 76.0;
+        p.text(title, rect(tx, ry + 9.0, tw, 20.0), &f.body, C_TEXT, a, LEFT);
+        p.text(sub, rect(tx, ry + 29.0, tw, 17.0), &f.small, C_DIM, a, LEFT);
+        toggle(st, p, *t, card.right - 18.0 - 44.0, ry + (AUDIO_ROW_H - 24.0) / 2.0, enabled);
+    }
+
+    // --- Pie: estado de los cambios y botones
+    let fy = WIN_H - MARGIN - 36.0;
+    let dirty = st.cfg != st.live;
+    if dirty {
+        p.circle(MARGIN + 4.0, fy + 18.0, 3.5, C_WARN, 1.0);
+        p.text("Cambios sin aplicar · se aplican al instante, sin reiniciar", rect(MARGIN + 14.0, fy, 420.0, 36.0), &f.small, C_DIM, 1.0, LEFT);
+    } else {
+        p.text("Enter guarda · Esc cierra", rect(MARGIN, fy, 420.0, 36.0), &f.small, C_FAINT, 1.0, LEFT);
+    }
+    let save = rect(WIN_W - MARGIN - 124.0, fy, 124.0, 36.0);
+    let cancel = rect(save.left - 12.0 - 112.0, fy, 112.0, 36.0);
+    let pressed_save = st.pressed == Some(Hit::Save) && st.hover == Some(Hit::Save);
+    let c_save = if pressed_save {
+        mix(C_ACCENT, 0x000000, 0.15)
+    } else if st.hover == Some(Hit::Save) {
+        C_ACCENT_HOVER
+    } else {
+        C_ACCENT
+    };
+    p.fill(save, 9.0, c_save, 1.0);
+    p.text("Guardar", save, &f.body_sb, C_ON_ACCENT, 1.0, CENTER);
+    if st.hover == Some(Hit::Cancel) {
+        p.fill(cancel, 9.0, C_FIELD, 1.0);
+    }
+    p.stroke(cancel, 9.0, C_BORDER, 1.0);
+    p.text("Cancelar", cancel, &f.body, C_TEXT, 1.0, CENTER);
+    st.hits.push((save, Hit::Save));
+    st.hits.push((cancel, Hit::Cancel));
+}
+
+/// Titulo de seccion + tarjeta. Devuelve el rectangulo de la tarjeta.
+unsafe fn section(p: &Painter, f: &Fonts, title: &str, x: f32, y: f32, w: f32, h: f32) -> D2D_RECT_F {
+    p.text(title, rect(x + 4.0, y, w, 16.0), &f.caption, C_DIM, 0.85, LEFT);
+    let r = rect(x, y + 22.0, w, h);
+    p.fill(r, 12.0, C_CARD, 1.0);
+    p.stroke(r, 12.0, C_BORDER, 1.0);
+    r
+}
+
+unsafe fn segmented(st: &mut State, p: &Painter, g: Group, labels: &[String], r: D2D_RECT_F) {
+    p.fill(r, 8.0, C_FIELD, 1.0);
+    let n = labels.len().max(1) as f32;
+    let sw = (r.right - r.left - 6.0) / n;
+    let pos = st.seg_pos[g as usize];
+    if pos >= 0.0 {
+        let t = rect(r.left + 3.0 + pos * sw, r.top + 3.0, sw, r.bottom - r.top - 6.0);
+        p.fill(t, 6.0, C_THUMB, 1.0);
+    }
+    let sel = selected(st, g);
+    for (i, l) in labels.iter().enumerate() {
+        let cell = rect(r.left + 3.0 + i as f32 * sw, r.top, sw, r.bottom - r.top);
+        let hit = Hit::Seg(g, i);
+        let is_sel = sel == Some(i);
+        if !is_sel && st.hover == Some(hit) {
+            p.fill(rect(cell.left, r.top + 3.0, sw, r.bottom - r.top - 6.0), 6.0, C_FIELD_HOVER, 1.0);
+        }
+        let font = if is_sel { &st.fonts.body_sb } else { &st.fonts.body };
+        p.text(l, cell, font, if is_sel { C_TEXT } else { C_DIM }, 1.0, CENTER);
+        st.hits.push((cell, hit));
+    }
+}
+
+unsafe fn stepper(st: &mut State, p: &Painter, s: Step, value: &str, r: D2D_RECT_F) {
+    p.fill(r, 8.0, C_FIELD, 1.0);
+    let minus = rect(r.left + 3.0, r.top + 3.0, 26.0, r.bottom - r.top - 6.0);
+    let plus = rect(r.right - 29.0, r.top + 3.0, 26.0, r.bottom - r.top - 6.0);
+    for (b, d, g) in [(minus, -1, "−"), (plus, 1, "+")] {
+        let hit = Hit::Step(s, d);
+        if st.hover == Some(hit) {
+            let c = if st.pressed == Some(hit) { C_THUMB } else { C_FIELD_HOVER };
+            p.fill(b, 6.0, c, 1.0);
+        }
+        p.text(g, b, &st.fonts.glyph, C_TEXT, 0.9, CENTER);
+        st.hits.push((b, hit));
+    }
+    let v = rect(minus.right, r.top, plus.left - minus.right, r.bottom - r.top);
+    p.text(value, v, &st.fonts.body_sb, C_TEXT, 1.0, CENTER);
+    st.hits.push((v, Hit::StepValue(s)));
+}
+
+unsafe fn toggle(st: &mut State, p: &Painter, t: Tog, x: f32, y: f32, enabled: bool) {
+    let r = rect(x, y, 44.0, 24.0);
+    let k = st.tog_pos[t as usize];
+    let a = if enabled { 1.0 } else { 0.4 };
+    let hov = enabled && st.hover == Some(Hit::Toggle(t));
+    let on = if hov { C_ACCENT_HOVER } else { C_ACCENT };
+    let off = if hov { 0x4a4a58 } else { C_THUMB };
+    p.fill(r, 12.0, mix(off, on, k), a);
+    let kx = r.left + 12.0 + k * 20.0;
+    p.circle(kx, r.top + 12.0, 8.5, mix(C_KNOB_OFF, C_KNOB_ON, k), a);
+    if enabled {
+        // Zona clicable un poco mas grande que el switch.
+        st.hits.push((rect(x - 6.0, y - 8.0, 56.0, 40.0), Hit::Toggle(t)));
+    }
+}
+
+// ---------------------------------------------------------------------------------------
+// Animacion
+
+/// Arranca el timer de animacion si algun selector/switch no llego a su destino.
+unsafe fn kick(st: &mut State) {
+    if !st.animating {
+        st.animating = true;
+        SetTimer(st.hwnd, TIMER_ANIM, 15, None);
+    }
+}
+
+/// Avanza las animaciones; devuelve false cuando todo llego a destino.
+fn step_anim(st: &mut State) -> bool {
+    let mut moving = false;
+    for g in [Group::Res, Group::Fps, Group::Codec, Group::Quality, Group::Secs, Group::Bitrate] {
+        let target = selected(st, g).map_or(-1.0, |i| i as f32);
+        let cur = &mut st.seg_pos[g as usize];
+        if target < 0.0 || *cur < 0.0 {
+            *cur = target; // aparece/desaparece sin deslizar
+        } else if (*cur - target).abs() > 0.004 {
+            *cur += (target - *cur) * 0.32;
+            moving = true;
+        } else {
+            *cur = target;
+        }
+    }
+    for t in [Tog::Audio, Tog::Mic, Tog::Denoise] {
+        let target = if toggle_on(&st.cfg, t) { 1.0 } else { 0.0 };
+        let cur = &mut st.tog_pos[t as usize];
+        if (*cur - target).abs() > 0.004 {
+            *cur += (target - *cur) * 0.3;
+            moving = true;
+        } else {
+            *cur = target;
+        }
+    }
+    moving
 }
 
 // ---------------------------------------------------------------------------------------
 // Acciones
 
+fn apply_step(c: &mut Config, s: Step, dir: i32, fast: bool) {
+    let mul = if fast { 5 } else { 1 };
+    match s {
+        Step::Secs => {
+            let v = c.buffer_seconds as i64 + dir as i64 * 5 * mul;
+            c.buffer_seconds = v.clamp(5, 600) as u32;
+        }
+    }
+}
+
+/// Click (o tecla) sobre una zona. Las acciones modales (menu, dialogo) se hacen sin
+/// tener tomado el estado, porque su bucle de mensajes vuelve a entrar en wnd_proc.
+unsafe fn activate(hwnd: HWND, hit: Hit) {
+    match hit {
+        Hit::Source => pick_source(hwnd),
+        Hit::Folder => browse(hwnd),
+        Hit::Save => save_and_close(hwnd),
+        Hit::Cancel => {
+            let _ = DestroyWindow(hwnd);
+        }
+        Hit::Seg(g, i) => {
+            with(|st| {
+                let c = &mut st.cfg;
+                match g {
+                    Group::Res => c.output_height = st.heights.get(i).copied().unwrap_or(0),
+                    Group::Fps => c.fps = if i == 0 { 30 } else { 60 },
+                    Group::Codec => c.codec = st.codecs.get(i).copied().unwrap_or(Codec::Hevc),
+                    Group::Quality => c.bitrate_kbps = QUALITY_PRESETS[i].1,
+                    Group::Secs => c.buffer_seconds = SECONDS[i],
+                    Group::Bitrate => c.bitrate_kbps = st.bitrates.get(i).copied().unwrap_or(c.bitrate_kbps),
+                }
+                kick(st);
+            });
+        }
+        Hit::Toggle(t) => {
+            with(|st| {
+                let c = &mut st.cfg;
+                match t {
+                    Tog::Audio => c.audio = !c.audio,
+                    Tog::Mic => c.microphone = !c.microphone,
+                    Tog::Denoise => c.mic_noise_suppression = !c.mic_noise_suppression,
+                }
+                kick(st);
+            });
+        }
+        Hit::Step(..) | Hit::StepValue(_) => {}
+    }
+    let _ = InvalidateRect(hwnd, None, false);
+}
+
+unsafe fn pick_source(hwnd: HWND) {
+    let Some((anchor, cfg)) = with(|st| {
+        st.monitors = capture::list_monitors();
+        let r = st.hits.iter().find(|h| h.1 == Hit::Source).map(|h| h.0);
+        (r.map(|r| (r, st.dpi)), st.cfg.clone())
+    }) else {
+        return;
+    };
+    let monitors = capture::list_monitors();
+    let windows = capture::list_windows();
+    let Ok(menu) = CreatePopupMenu() else { return };
+    let add = |id: u32, text: &str, flags: MENU_ITEM_FLAGS| {
+        let t = wide(text);
+        let _ = AppendMenuW(menu, flags, id as usize, PCWSTR(t.as_ptr()));
+    };
+    // Entradas: monitores (0..) y ventanas (100..).
+    add(0, "Pantallas", MF_STRING | MF_GRAYED);
+    for (i, m) in monitors.iter().enumerate() {
+        let idx = if m.primary { 0 } else { i as u32 + 1 };
+        let checked = cfg.source == Source::Monitor && (cfg.monitor == idx || cfg.monitor == i as u32 + 1);
+        let label = format!("Pantalla {}   {}×{}{}", i + 1, m.width, m.height, if m.primary { "   (principal)" } else { "" });
+        add(MENU_BASE + i as u32, &label, MF_STRING | if checked { MF_CHECKED } else { MF_UNCHECKED });
+    }
+    let _ = AppendMenuW(menu, MF_SEPARATOR, 0, None);
+    add(0, "Ventanas", MF_STRING | MF_GRAYED);
+    if windows.is_empty() {
+        add(0, "(no hay ventanas)", MF_STRING | MF_GRAYED);
+    }
+    for (i, wi) in windows.iter().enumerate() {
+        let title: String = if wi.title.chars().count() > 60 { wi.title.chars().take(60).collect::<String>() + "…" } else { wi.title.clone() };
+        let checked = cfg.source == Source::Window && wi.exe.eq_ignore_ascii_case(&cfg.window_exe) && wi.title == cfg.window_title;
+        add(MENU_BASE + 100 + i as u32, &format!("{title}   ·   {}", wi.exe), MF_STRING | if checked { MF_CHECKED } else { MF_UNCHECKED });
+    }
+    let mut pt = POINT::default();
+    if let Some((r, dpi)) = anchor {
+        pt = POINT { x: (r.left * dpi / 96.0) as i32, y: ((r.bottom + 4.0) * dpi / 96.0) as i32 };
+        let _ = ClientToScreen(hwnd, &mut pt);
+    }
+    let cmd = TrackPopupMenu(menu, TPM_RETURNCMD | TPM_LEFTALIGN | TPM_TOPALIGN | TPM_NONOTIFY, pt.x, pt.y, 0, hwnd, None).0 as u32;
+    let _ = DestroyMenu(menu);
+    if cmd < MENU_BASE {
+        return;
+    }
+    let i = (cmd - MENU_BASE) as usize;
+    with(|st| {
+        if i < 100 {
+            if let Some(m) = monitors.get(i) {
+                st.cfg.source = Source::Monitor;
+                st.cfg.monitor = if m.primary { 0 } else { i as u32 + 1 };
+            }
+        } else if let Some(wi) = windows.get(i - 100) {
+            st.cfg.source = Source::Window;
+            st.cfg.window_exe = wi.exe.clone();
+            st.cfg.window_title = wi.title.clone();
+        }
+    });
+}
+
 unsafe fn browse(hwnd: HWND) {
+    let current = with(|st| st.cfg.output_dir.clone()).unwrap_or_default();
     let r = (|| -> windows::core::Result<Option<String>> {
         let dlg: IFileOpenDialog = CoCreateInstance(&FileOpenDialog, None, CLSCTX_INPROC_SERVER)?;
         dlg.SetOptions(dlg.GetOptions()? | FOS_PICKFOLDERS | FOS_FORCEFILESYSTEM | FOS_PATHMUSTEXIST)?;
         dlg.SetTitle(w!("Carpeta donde guardar los clips"))?;
-        let current = with_state(|s| s.output_dir.clone()).unwrap_or_default();
         let cw = wide(&current.to_string_lossy());
         if let Ok(item) = SHCreateItemFromParsingName::<_, _, IShellItem>(PCWSTR(cw.as_ptr()), None) {
             let _ = dlg.SetFolder(&item);
@@ -589,8 +888,7 @@ unsafe fn browse(hwnd: HWND) {
     })();
     match r {
         Ok(Some(path)) => {
-            set_text(hwnd, ID_DIR, &path);
-            with_state(|s| s.output_dir = PathBuf::from(path));
+            with(|st| st.cfg.output_dir = PathBuf::from(path));
         }
         Ok(None) => {}
         Err(e) => crate::log!("selector de carpeta: {e}"),
@@ -598,86 +896,182 @@ unsafe fn browse(hwnd: HWND) {
 }
 
 unsafe fn save_and_close(hwnd: HWND) {
-    match read(hwnd) {
-        Ok(cfg) => {
-            ui::send(Request::Apply(cfg.sanitized()));
-            let _ = DestroyWindow(hwnd);
-        }
-        Err(e) => {
-            let t = wide(&e);
-            MessageBoxW(hwnd, PCWSTR(t.as_ptr()), w!("Clipper"), MB_ICONWARNING | MB_OK);
-        }
+    if let Some(cfg) = with(|st| st.cfg.clone()) {
+        ui::send(Request::Apply(cfg.sanitized()));
     }
+    let _ = DestroyWindow(hwnd);
+}
+
+// ---------------------------------------------------------------------------------------
+// Mensajes
+
+fn mouse_dip(st: &State, lp: LPARAM) -> (f32, f32) {
+    let x = (lp.0 & 0xffff) as i16 as f32;
+    let y = ((lp.0 >> 16) & 0xffff) as i16 as f32;
+    (x * 96.0 / st.dpi, y * 96.0 / st.dpi)
+}
+
+fn hit_at(st: &State, x: f32, y: f32) -> Option<Hit> {
+    st.hits.iter().rev().find(|(r, _)| contains(r, x, y)).map(|h| h.1)
 }
 
 unsafe extern "system" fn wnd_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRESULT {
     match msg {
+        WM_PAINT => {
+            let mut ps = PAINTSTRUCT::default();
+            BeginPaint(hwnd, &mut ps);
+            with(|st| paint(st));
+            let _ = EndPaint(hwnd, &ps);
+            LRESULT(0)
+        }
+        WM_ERASEBKGND => LRESULT(1),
+        WM_SIZE => {
+            with(|st| {
+                if let Some(rt) = &st.rt {
+                    let w = (lp.0 & 0xffff) as u32;
+                    let h = ((lp.0 >> 16) & 0xffff) as u32;
+                    let _ = rt.Resize(&D2D_SIZE_U { width: w, height: h });
+                }
+            });
+            LRESULT(0)
+        }
+        WM_MOUSEMOVE => {
+            let changed = with(|st| {
+                if !st.tracking {
+                    let mut tme = TRACKMOUSEEVENT { cbSize: std::mem::size_of::<TRACKMOUSEEVENT>() as u32, dwFlags: TME_LEAVE, hwndTrack: hwnd, dwHoverTime: 0 };
+                    let _ = TrackMouseEvent(&mut tme);
+                    st.tracking = true;
+                }
+                let (x, y) = mouse_dip(st, lp);
+                let h = hit_at(st, x, y);
+                let changed = h != st.hover;
+                st.hover = h;
+                changed
+            });
+            if changed == Some(true) {
+                let _ = InvalidateRect(hwnd, None, false);
+            }
+            LRESULT(0)
+        }
+        WM_MOUSELEAVE_ => {
+            with(|st| {
+                st.tracking = false;
+                st.hover = None;
+            });
+            let _ = InvalidateRect(hwnd, None, false);
+            LRESULT(0)
+        }
+        WM_SETCURSOR if (lp.0 & 0xffff) as u32 == HTCLIENT => {
+            let hand = with(|st| st.hover.is_some_and(|h| !matches!(h, Hit::StepValue(_)))).unwrap_or(false);
+            let _ = SetCursor(LoadCursorW(None, if hand { IDC_HAND } else { IDC_ARROW }).unwrap_or_default());
+            LRESULT(1)
+        }
+        WM_LBUTTONDOWN | WM_LBUTTONDBLCLK => {
+            let fast = wp.0 & 0x4 != 0; // MK_SHIFT
+            let hit = with(|st| {
+                let (x, y) = mouse_dip(st, lp);
+                let h = hit_at(st, x, y);
+                st.pressed = h;
+                st.hover = h;
+                // Los steppers actuan al apretar y se repiten mientras se mantiene.
+                if let Some(Hit::Step(s, d)) = h {
+                    apply_step(&mut st.cfg, s, d, fast);
+                    kick(st);
+                    SetTimer(hwnd, TIMER_REPEAT, 380, None);
+                }
+                h
+            })
+            .flatten();
+            if hit.is_some() {
+                SetCapture(hwnd);
+            }
+            let _ = InvalidateRect(hwnd, None, false);
+            LRESULT(0)
+        }
+        WM_LBUTTONUP => {
+            let _ = KillTimer(hwnd, TIMER_REPEAT);
+            let _ = ReleaseCapture();
+            let fire = with(|st| {
+                let (x, y) = mouse_dip(st, lp);
+                let h = hit_at(st, x, y);
+                let pressed = st.pressed.take();
+                if h.is_some() && h == pressed && !matches!(h, Some(Hit::Step(..))) {
+                    h
+                } else {
+                    None
+                }
+            })
+            .flatten();
+            let _ = InvalidateRect(hwnd, None, false);
+            if let Some(h) = fire {
+                activate(hwnd, h);
+            }
+            LRESULT(0)
+        }
+        WM_MOUSEWHEEL => {
+            let delta = ((wp.0 >> 16) & 0xffff) as i16;
+            let fast = wp.0 & 0x4 != 0;
+            let mut pt = POINT { x: (lp.0 & 0xffff) as i16 as i32, y: ((lp.0 >> 16) & 0xffff) as i16 as i32 };
+            let _ = ScreenToClient(hwnd, &mut pt);
+            with(|st| {
+                let x = pt.x as f32 * 96.0 / st.dpi;
+                let y = pt.y as f32 * 96.0 / st.dpi;
+                if let Some(Hit::Step(s, _) | Hit::StepValue(s)) = hit_at(st, x, y) {
+                    apply_step(&mut st.cfg, s, if delta > 0 { 1 } else { -1 }, fast);
+                    kick(st);
+                }
+            });
+            let _ = InvalidateRect(hwnd, None, false);
+            LRESULT(0)
+        }
+        WM_TIMER => {
+            match wp.0 {
+                TIMER_ANIM => {
+                    let done = with(|st| {
+                        let moving = step_anim(st);
+                        if !moving {
+                            st.animating = false;
+                        }
+                        !moving
+                    });
+                    if done != Some(false) {
+                        let _ = KillTimer(hwnd, TIMER_ANIM);
+                    }
+                }
+                TIMER_REPEAT => {
+                    with(|st| {
+                        if let (Some(Hit::Step(s, d)), true) = (st.pressed, st.pressed == st.hover) {
+                            apply_step(&mut st.cfg, s, d, false);
+                            kick(st);
+                        }
+                    });
+                    SetTimer(hwnd, TIMER_REPEAT, 55, None);
+                }
+                _ => {}
+            }
+            let _ = InvalidateRect(hwnd, None, false);
+            LRESULT(0)
+        }
         WM_COMMAND => {
-            let id = (wp.0 & 0xffff) as i32;
-            let code = ((wp.0 >> 16) & 0xffff) as u32;
-            match id {
+            match wp.0 & 0xffff {
                 ID_OK => save_and_close(hwnd),
                 ID_CANCEL => {
                     let _ = DestroyWindow(hwnd);
-                }
-                ID_BROWSE => browse(hwnd),
-                ID_REFRESH => {
-                    if let Ok(cfg) = read(hwnd) {
-                        fill_sources(hwnd, &cfg);
-                    }
-                }
-                ID_AUDIO_LBL if code == STN_CLICKED => {
-                    let c = item(hwnd, ID_AUDIO);
-                    let on = SendMessageW(c, BM_GETCHECK, WPARAM(0), LPARAM(0)).0 == BST_CHECKED.0 as isize;
-                    SendMessageW(c, BM_SETCHECK, WPARAM(if on { 0 } else { BST_CHECKED.0 as usize }), LPARAM(0));
-                    sync(hwnd);
-                }
-                ID_AUDIO => sync(hwnd),
-                ID_QUALITY | ID_SECS | ID_CODEC | ID_FPS | ID_RES if code == CBN_SELCHANGE => sync(hwnd),
-                ID_KBPS | ID_SECS_EDIT if code == EN_CHANGE => {
-                    // Solo recalcula la RAM (sync reescribiria lo que se esta tipeando).
-                    let text = match read(hwnd) {
-                        Ok(cfg) => {
-                            let (mean, peak) = cfg.estimated_ram_mb();
-                            format!("RAM estimada: ~{mean} MB (hasta ~{peak} MB en escenas con mucho movimiento)")
-                        }
-                        Err(e) => e,
-                    };
-                    set_text(hwnd, ID_RAM, &text);
                 }
                 _ => {}
             }
             LRESULT(0)
         }
-        WM_CTLCOLORSTATIC | WM_CTLCOLOREDIT | WM_CTLCOLORLISTBOX | WM_CTLCOLORBTN => {
-            let hdc = HDC(wp.0 as *mut _);
-            let ctl = HWND(lp.0 as *mut _);
-            let id = GetDlgCtrlID(ctl);
-            let field = msg == WM_CTLCOLOREDIT || msg == WM_CTLCOLORLISTBOX || id == ID_DIR || id == ID_KBPS || id == ID_SECS_EDIT;
-            let color = match id {
-                ID_RAM => ACCENT,
-                ID_UNIT | 71 => TEXT_DIM,
-                _ if (ID_LABEL..ID_LABEL + LABELS.len() as i32).contains(&id) => TEXT_DIM,
-                _ => TEXT,
-            };
-            SetTextColor(hdc, color);
-            SetBkColor(hdc, if field { FIELD_BG } else { BG });
-            let brush = with_state(|s| if field { s.field_bg } else { s.bg }).unwrap_or_default();
-            LRESULT(brush.0 as isize)
-        }
-        WM_ERASEBKGND => {
-            let hdc = HDC(wp.0 as *mut _);
-            let mut rc = RECT::default();
-            let _ = GetClientRect(hwnd, &mut rc);
-            if let Some(b) = with_state(|s| s.bg) {
-                FillRect(hdc, &rc, b);
-            }
-            LRESULT(1)
-        }
         WM_DPICHANGED => {
+            let dpi = (wp.0 & 0xffff) as f32;
             let r = &*(lp.0 as *const RECT);
+            with(|st| {
+                st.dpi = dpi;
+                st.rt = None; // se recrea con el dpi nuevo en el proximo WM_PAINT
+                st.brush = None;
+            });
             let _ = SetWindowPos(hwnd, None, r.left, r.top, r.right - r.left, r.bottom - r.top, SWP_NOZORDER | SWP_NOACTIVATE);
-            layout(hwnd);
+            let _ = InvalidateRect(hwnd, None, false);
             LRESULT(0)
         }
         WM_CLOSE => {
@@ -685,12 +1079,14 @@ unsafe extern "system" fn wnd_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM)
             LRESULT(0)
         }
         WM_DESTROY => {
-            // Libera todo: con la ventana cerrada no queda nada vivo.
-            if let Some(st) = STATE.with(|s| s.borrow_mut().take()) {
-                let _ = DeleteObject(st.font);
-                let _ = DeleteObject(st.bg);
-                let _ = DeleteObject(st.field_bg);
-            }
+            let _ = KillTimer(hwnd, TIMER_ANIM);
+            let _ = KillTimer(hwnd, TIMER_REPEAT);
+            // Libera fabricas, render target y fuentes: cerrada no queda nada vivo.
+            STATE.with(|s| {
+                if let Ok(mut g) = s.try_borrow_mut() {
+                    g.take();
+                }
+            });
             LRESULT(0)
         }
         _ => DefWindowProcW(hwnd, msg, wp, lp),

@@ -1,12 +1,14 @@
-//! Audio del sistema: WASAPI loopback -> PCM 16 bit 48 kHz estereo -> AAC (MFT de Windows).
-//! Cuando no suena nada, Windows no entrega paquetes: rellenamos con silencio para que
-//! la linea de tiempo del audio siga alineada con el video.
+//! Audio: WASAPI loopback (sistema) y/o microfono -> mezcla estereo 48 kHz -> AAC (MFT de
+//! Windows), una sola pista. La mezcla avanza al ritmo del reloj: cuando una entrada no
+//! entrega nada (ej. no suena nada) aporta silencio, asi el audio sigue alineado con el video.
 
 use crate::buffer::{Packet, SharedRing};
 use crate::config::Config;
 use crate::mf::*;
 use crate::util::now_hns;
 use std::sync::atomic::{AtomicBool, Ordering};
+use nnnoiseless::DenoiseState;
+use std::collections::VecDeque;
 use std::sync::Arc;
 use std::time::Duration;
 use windows::core::{Result, GUID};
@@ -20,6 +22,7 @@ use windows::Win32::System::Com::*;
 
 const RATE: u32 = 48_000;
 const CH: u32 = 2;
+const FRAME: usize = DenoiseState::FRAME_SIZE;
 const AAC_FRAME: usize = 1024; // muestras por canal en cada frame AAC
 
 /// Hilo de audio en marcha; `stop` lo detiene y espera a que termine.
@@ -160,7 +163,7 @@ enum SampleFmt {
     I32,
 }
 
-/// Remuestreo lineal simple a 48 kHz (solo se usa si el mezclador no esta en 48 kHz).
+/// Remuestreo lineal simple a 48 kHz (solo se usa si el dispositivo no esta en 48 kHz).
 struct Resampler {
     step: f64,
     pos: f64,
@@ -168,14 +171,14 @@ struct Resampler {
 }
 
 impl Resampler {
-    fn process(&mut self, input: &[[f32; 2]], out: &mut Vec<i16>) {
+    fn process(&mut self, input: &[[f32; 2]], out: &mut Vec<[f32; 2]>) {
         for &cur in input {
             while self.pos <= 1.0 {
                 let t = self.pos as f32;
-                for c in 0..2 {
-                    let v = self.prev[c] + (cur[c] - self.prev[c]) * t;
-                    out.push((v.clamp(-1.0, 1.0) * 32767.0) as i16);
-                }
+                out.push([
+                    self.prev[0] + (cur[0] - self.prev[0]) * t,
+                    self.prev[1] + (cur[1] - self.prev[1]) * t,
+                ]);
                 self.pos += self.step;
             }
             self.pos -= 1.0;
@@ -184,17 +187,59 @@ impl Resampler {
     }
 }
 
-fn run(cfg: &Config, ring: &SharedRing, stop: &AtomicBool) -> Result<()> {
-    unsafe {
-        let (aac, aac_type) = create_aac(cfg.audio_bitrate_kbps)?;
-        ring.lock().unwrap().audio_type = Some(blob_of(&aac_type)?);
+/// Supresion de ruido RNNoise (nnnoiseless): mono, 48 kHz, frames de 480 muestras (10 ms)
+/// en escala de i16. Agrega ~10 ms de retardo, que entran en el margen de la mezcla.
+struct Denoiser {
+    state: Box<DenoiseState<'static>>,
+    pending: Vec<f32>,
+    out: Vec<f32>,
+    first: bool,
+}
 
-        let enumerator: IMMDeviceEnumerator = CoCreateInstance(&MMDeviceEnumerator, None, CLSCTX_ALL)?;
-        let device = enumerator.GetDefaultAudioEndpoint(eRender, eConsole)?;
+impl Denoiser {
+    fn new() -> Self {
+        Self { state: DenoiseState::new(), pending: Vec::with_capacity(FRAME * 2), out: vec![0.0; FRAME], first: true }
+    }
+
+    fn process(&mut self, input: &[[f32; 2]], queue: &mut VecDeque<[f32; 2]>) {
+        self.pending.extend(input.iter().map(|s| (s[0] + s[1]) * 0.5 * 32768.0));
+        let mut used = 0;
+        while self.pending.len() - used >= FRAME {
+            self.state.process_frame(&mut self.out, &self.pending[used..used + FRAME]);
+            used += FRAME;
+            // El primer frame trae un fundido de entrada del modelo: va como silencio.
+            let first = std::mem::replace(&mut self.first, false);
+            queue.extend(self.out.iter().map(|&v| {
+                let v = if first { 0.0 } else { v / 32768.0 };
+                [v, v]
+            }));
+        }
+        self.pending.drain(..used);
+    }
+}
+
+/// Una entrada WASAPI (loopback del sistema o microfono) convertida a estereo f32 48 kHz.
+struct Input {
+    name: &'static str,
+    client: IAudioClient,
+    capture: IAudioCaptureClient,
+    fmt: SampleFmt,
+    channels: usize,
+    resampler: Option<Resampler>,
+    queue: VecDeque<[f32; 2]>,
+    gain: f32,
+    scratch: Vec<[f32; 2]>,
+    resampled: Vec<[f32; 2]>,
+    denoiser: Option<Denoiser>,
+}
+
+impl Input {
+    unsafe fn open(enumerator: &IMMDeviceEnumerator, name: &'static str, flow: EDataFlow, gain: f32, denoise: bool) -> Result<Input> {
+        let device = enumerator.GetDefaultAudioEndpoint(flow, eConsole)?;
         let client: IAudioClient = device.Activate(CLSCTX_ALL, None)?;
         let mix = client.GetMixFormat()?;
         let wf = *mix;
-        let channels = wf.nChannels as usize;
+        let channels = wf.nChannels.max(1) as usize;
         let in_rate = wf.nSamplesPerSec;
         let fmt = {
             let tag = wf.wFormatTag as u32;
@@ -211,72 +256,154 @@ fn run(cfg: &Config, ring: &SharedRing, stop: &AtomicBool) -> Result<()> {
                 _ => SampleFmt::F32,
             }
         };
-        crate::log!("audio: mezclador {} Hz, {} canales, {} bits", in_rate, channels, { wf.wBitsPerSample });
-
-        client.Initialize(AUDCLNT_SHAREMODE_SHARED, AUDCLNT_STREAMFLAGS_LOOPBACK, 2_000_000, 0, mix, None)?;
+        crate::log!(
+            "audio {name}: {} Hz, {} canales, {} bits{}",
+            in_rate,
+            channels,
+            { wf.wBitsPerSample },
+            if denoise { ", supresion de ruido RNNoise" } else { "" }
+        );
+        let flags = if flow == eRender { AUDCLNT_STREAMFLAGS_LOOPBACK } else { 0 };
+        let r = client.Initialize(AUDCLNT_SHAREMODE_SHARED, flags, 2_000_000, 0, mix, None);
         CoTaskMemFree(Some(mix as *const _));
+        r?;
         let capture: IAudioCaptureClient = client.GetService()?;
         client.Start()?;
+        let resampler = (in_rate != RATE).then(|| Resampler { step: in_rate as f64 / RATE as f64, pos: 0.0, prev: [0.0; 2] });
+        Ok(Input {
+            name,
+            client,
+            capture,
+            fmt,
+            channels,
+            resampler,
+            queue: VecDeque::with_capacity(RATE as usize),
+            gain,
+            scratch: Vec::new(),
+            resampled: Vec::new(),
+            denoiser: denoise.then(Denoiser::new),
+        })
+    }
+
+    /// Lee todo lo que entrego el dispositivo y lo agrega a la cola (48 kHz estereo).
+    unsafe fn drain(&mut self) -> Result<()> {
+        loop {
+            let n = self.capture.GetNextPacketSize()?;
+            if n == 0 {
+                return Ok(());
+            }
+            let mut data = std::ptr::null_mut();
+            let mut frames = 0u32;
+            let mut flags = 0u32;
+            self.capture.GetBuffer(&mut data, &mut frames, &mut flags, None, None)?;
+            self.scratch.clear();
+            let silent = flags & AUDCLNT_BUFFERFLAGS_SILENT.0 as u32 != 0;
+            let (fmt, channels, gain) = (self.fmt, self.channels, self.gain);
+            for i in 0..frames as usize {
+                if silent {
+                    self.scratch.push([0.0, 0.0]);
+                    continue;
+                }
+                // Un microfono mono se duplica a los dos canales.
+                let get = |c: usize| -> f32 {
+                    let idx = i * channels + c.min(channels - 1);
+                    match fmt {
+                        SampleFmt::F32 => *(data as *const f32).add(idx),
+                        SampleFmt::I16 => *(data as *const i16).add(idx) as f32 / 32768.0,
+                        SampleFmt::I32 => *(data as *const i32).add(idx) as f32 / 2147483648.0,
+                    }
+                };
+                self.scratch.push([get(0) * gain, get(1) * gain]);
+            }
+            self.capture.ReleaseBuffer(frames)?;
+            let samples = match self.resampler.as_mut() {
+                Some(rs) => {
+                    self.resampled.clear();
+                    rs.process(&self.scratch, &mut self.resampled);
+                    &self.resampled
+                }
+                None => &self.scratch,
+            };
+            match self.denoiser.as_mut() {
+                Some(d) => d.process(samples, &mut self.queue),
+                None => self.queue.extend(samples.iter().copied()),
+            }
+        }
+    }
+}
+
+impl Drop for Input {
+    fn drop(&mut self) {
+        unsafe {
+            let _ = self.client.Stop();
+        }
+    }
+}
+
+fn run(cfg: &Config, ring: &SharedRing, stop: &AtomicBool) -> Result<()> {
+    unsafe {
+        let (aac, aac_type) = create_aac(cfg.audio_bitrate_kbps)?;
+        ring.lock().unwrap().audio_type = Some(blob_of(&aac_type)?);
+
+        let enumerator: IMMDeviceEnumerator = CoCreateInstance(&MMDeviceEnumerator, None, CLSCTX_ALL)?;
+        let mut inputs: Vec<Input> = Vec::new();
+        if cfg.audio {
+            inputs.push(Input::open(&enumerator, "sistema", eRender, 1.0, false)?);
+        }
+        if cfg.microphone {
+            match Input::open(&enumerator, "microfono", eCapture, cfg.mic_gain, cfg.mic_noise_suppression) {
+                Ok(i) => inputs.push(i),
+                // Sin microfono se sigue con el audio del sistema (si no hay nada, se reintenta).
+                Err(e) if !inputs.is_empty() => crate::log!("audio: no se pudo abrir el microfono: {e}"),
+                Err(e) => return Err(e),
+            }
+        }
 
         let keep = cfg.buffer_seconds as i64 * 10_000_000;
         let frame_hns = AAC_FRAME as i64 * 10_000_000 / RATE as i64;
+        // La mezcla va 50 ms detras del reloj: margen para el jitter de los dispositivos.
+        let delay = RATE as u64 / 20;
         let origin = now_hns();
-        let mut produced: u64 = 0; // muestras (por canal) a 48 kHz ya generadas
+        let mut produced: u64 = 0; // muestras (por canal) a 48 kHz ya mezcladas
         let mut aac_frames: u64 = 0;
         let mut out_frames: u64 = 0;
         let mut pcm: Vec<i16> = Vec::with_capacity(RATE as usize);
-        let mut stereo: Vec<[f32; 2]> = Vec::new();
-        let mut rs = Resampler { step: in_rate as f64 / RATE as f64, pos: 0.0, prev: [0.0; 2] };
         let mut encoded = Vec::new();
 
         while !stop.load(Ordering::Relaxed) {
             std::thread::sleep(Duration::from_millis(10));
-            loop {
-                let n = capture.GetNextPacketSize()?;
-                if n == 0 {
-                    break;
-                }
-                let mut data = std::ptr::null_mut();
-                let mut frames = 0u32;
-                let mut flags = 0u32;
-                capture.GetBuffer(&mut data, &mut frames, &mut flags, None, None)?;
-                stereo.clear();
-                let silent = flags & AUDCLNT_BUFFERFLAGS_SILENT.0 as u32 != 0;
-                for i in 0..frames as usize {
-                    if silent {
-                        stereo.push([0.0, 0.0]);
-                        continue;
-                    }
-                    let get = |c: usize| -> f32 {
-                        let idx = i * channels + c.min(channels - 1);
-                        match fmt {
-                            SampleFmt::F32 => *(data as *const f32).add(idx),
-                            SampleFmt::I16 => *(data as *const i16).add(idx) as f32 / 32768.0,
-                            SampleFmt::I32 => *(data as *const i32).add(idx) as f32 / 2147483648.0,
-                        }
-                    };
-                    stereo.push([get(0), get(1)]);
-                }
-                capture.ReleaseBuffer(frames)?;
-                let before = pcm.len();
-                if in_rate == RATE {
-                    for s in &stereo {
-                        pcm.push((s[0].clamp(-1.0, 1.0) * 32767.0) as i16);
-                        pcm.push((s[1].clamp(-1.0, 1.0) * 32767.0) as i16);
-                    }
-                } else {
-                    rs.process(&stereo, &mut pcm);
-                }
-                produced += ((pcm.len() - before) / 2) as u64;
+            for i in inputs.iter_mut() {
+                i.drain()?;
             }
 
-            // Relleno de silencio si el dispositivo no entrego nada (nadie reproduce audio).
+            // Mezcla al ritmo del reloj. Si una entrada no entrego nada (ej. loopback sin
+            // sonido) aporta silencio; asi audio y video quedan alineados.
             let expected = ((now_hns() - origin) as u64) * RATE as u64 / 10_000_000;
-            let lag = RATE as u64 / 10; // tolera 100 ms de jitter
-            if expected > produced + lag {
-                let missing = expected - produced - lag / 2;
-                pcm.extend(std::iter::repeat(0i16).take(missing as usize * 2));
-                produced += missing;
+            let target = expected.saturating_sub(delay);
+            if target > produced {
+                let n = (target - produced) as usize;
+                for _ in 0..n {
+                    let mut l = 0.0f32;
+                    let mut r = 0.0f32;
+                    for i in inputs.iter_mut() {
+                        if let Some([a, b]) = i.queue.pop_front() {
+                            l += a;
+                            r += b;
+                        }
+                    }
+                    pcm.push((l.clamp(-1.0, 1.0) * 32767.0) as i16);
+                    pcm.push((r.clamp(-1.0, 1.0) * 32767.0) as i16);
+                }
+                produced += n as u64;
+            }
+            // Deriva entre relojes: si una entrada acumula de mas, se descarta lo viejo.
+            for i in inputs.iter_mut() {
+                let max = (delay * 4) as usize;
+                if i.queue.len() > max {
+                    let extra = i.queue.len() - delay as usize;
+                    i.queue.drain(..extra);
+                    crate::log!("audio {}: descartadas {} muestras por deriva", i.name, extra);
+                }
             }
 
             // Codifica en bloques de 1024 muestras por canal.
@@ -302,7 +429,6 @@ fn run(cfg: &Config, ring: &SharedRing, stop: &AtomicBool) -> Result<()> {
                 }
             }
         }
-        let _ = client.Stop();
         Ok(())
     }
 }

@@ -53,6 +53,12 @@ pub struct Config {
     pub capture_cursor: bool,
     /// Captura el audio del sistema (lo que suena por la salida por defecto).
     pub audio: bool,
+    /// Captura el microfono por defecto y lo mezcla con el audio del sistema (misma pista).
+    pub microphone: bool,
+    /// Supresion de ruido RNNoise sobre el microfono (clics, teclado, ventilador).
+    pub mic_noise_suppression: bool,
+    /// Volumen del microfono en la mezcla (1.0 = sin cambios).
+    pub mic_gain: f32,
     pub audio_bitrate_kbps: u32,
     pub output_dir: PathBuf,
     /// Tope de RAM del buffer en MB. Si un juego muy movido lo supera, se acorta la ventana.
@@ -73,6 +79,9 @@ impl Default for Config {
             output_height: 0,
             capture_cursor: true,
             audio: true,
+            microphone: false,
+            mic_noise_suppression: true,
+            mic_gain: 1.0,
             audio_bitrate_kbps: 192,
             output_dir: PathBuf::from(r"V:\Videos"),
             max_buffer_mb: 1024,
@@ -121,6 +130,7 @@ impl Config {
         self.buffer_seconds = self.buffer_seconds.clamp(5, 600);
         self.bitrate_kbps = self.bitrate_kbps.clamp(1000, 150_000);
         self.max_buffer_mb = self.max_buffer_mb.clamp(64, 16_384);
+        self.mic_gain = if self.mic_gain.is_finite() { self.mic_gain.clamp(0.0, 4.0) } else { 1.0 };
         self.audio_bitrate_kbps = match self.audio_bitrate_kbps {
             0..=111 => 96,
             112..=143 => 128,
@@ -133,11 +143,16 @@ impl Config {
         self
     }
 
+    /// Hay alguna fuente de audio (sistema o microfono)?
+    pub fn has_audio(&self) -> bool {
+        self.audio || self.microphone
+    }
+
     /// RAM estimada del buffer en MB: (bitrate medio, pico VBR 2x). El buffer guarda
     /// ~2 s extra para poder empezar el clip en un keyframe.
     pub fn estimated_ram_mb(&self) -> (u32, u32) {
         let secs = (self.buffer_seconds + 2) as u64;
-        let audio = if self.audio { self.audio_bitrate_kbps as u64 } else { 0 };
+        let audio = if self.has_audio() { self.audio_bitrate_kbps as u64 } else { 0 };
         let mean = (self.bitrate_kbps as u64 + audio) * secs / 8 / 1000;
         let peak = (self.bitrate_kbps as u64 * 2 + audio) * secs / 8 / 1000;
         (mean as u32, peak as u32)

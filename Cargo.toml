@@ -5,6 +5,7 @@ edition = "2021"
 description = "Buffer de repeticion liviano para Windows (WGC + encoder de hardware via Media Foundation)"
 
 [dependencies]
+nnnoiseless = { version = "0.5.2", default-features = false }
 serde = { version = "1", features = ["derive"] }
 toml = "0.8"
 
@@ -12,6 +13,7 @@ toml = "0.8"
 version = "0.58"
 features = [
     "Foundation",
+    "Foundation_Numerics",
     "Graphics",
     "Graphics_Capture",
     "Graphics_DirectX",
@@ -19,6 +21,9 @@ features = [
     "Win32_Foundation",
     "Win32_Graphics_Direct3D",
     "Win32_Graphics_Direct3D11",
+    "Win32_Graphics_Direct2D",
+    "Win32_Graphics_Direct2D_Common",
+    "Win32_Graphics_DirectWrite",
     "Win32_Graphics_Dwm",
     "Win32_Graphics_Dxgi",
     "Win32_Graphics_Dxgi_Common",

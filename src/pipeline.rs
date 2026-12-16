@@ -233,16 +233,17 @@ impl Worker {
         log!("captura {}: {}x{} en {}", source_name, cap.width, cap.height, adapter);
         let (vs, vh) = video::start(&cfg, gpu, cap, self.ring.clone()).map_err(|e| format!("encoder {}: {e}", cfg.codec.label()))?;
         log!("encoder: {} -> {}x{} @ {} fps, {} kbps", vs.encoder_name, vs.out_w, vs.out_h, cfg.fps, cfg.bitrate_kbps);
-        let audio = cfg.audio.then(|| audio::start(&cfg, self.ring.clone()));
+        let audio = cfg.has_audio().then(|| audio::start(&cfg, self.ring.clone()));
         self.running = Some(Running { video: vh, audio });
 
         *CURRENT.lock().unwrap() = Some(cfg.clone());
         ui::set_tooltip(&format!(
-            "Clipper - {}s, {}p{} {} (Alt+F10)",
+            "Clipper - {}s, {}p{} {}{} (Alt+F10)",
             cfg.buffer_seconds,
             vs.out_h,
             cfg.fps,
-            cfg.codec.label()
+            cfg.codec.label(),
+            if cfg.microphone { " + mic" } else { "" }
         ));
         Ok(())
     }
