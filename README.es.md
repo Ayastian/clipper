@@ -81,7 +81,8 @@ Clipper vive en la bandeja del sistema.
 - **Alt+F10** (o *Guardar clip* en el menú de la bandeja) guarda los últimos N segundos en la
   carpeta de clips (por defecto `Videos\Clipper`). Un aviso chico lo confirma.
 - **Doble clic** en el icono, o *Configuración…*, para cambiar fuente, calidad, segundos,
-  audio, atajo, idioma y carpeta. **Enter** guarda y **Esc** cierra.
+  carpeta, audio, atajo, idioma, **iniciar con Windows** y actualizaciones. **Enter** guarda
+  y **Esc** cierra.
 - **Atajo:** haz clic en el campo y presiona la combinación. Puedes usar Ctrl, Alt o Win con
   cualquier tecla; F1–F24, Pausa y Bloq Despl también funcionan solas. Si otra app ya usa
   esa combinación, Clipper te avisa y mantiene la anterior.

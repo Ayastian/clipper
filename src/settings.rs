@@ -97,9 +97,10 @@ enum Tog {
     Mic = 1,
     Denoise = 2,
     Updates = 3,
+    Startup = 4,
 }
 
-const TOGGLES: [Tog; 4] = [Tog::Audio, Tog::Mic, Tog::Denoise, Tog::Updates];
+const TOGGLES: [Tog; 5] = [Tog::Audio, Tog::Mic, Tog::Denoise, Tog::Updates, Tog::Startup];
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 enum Step {
@@ -155,7 +156,7 @@ struct State {
     tracking: bool,
     /// Posicion animada del selector de cada grupo (indice como float; <0 = sin seleccion).
     seg_pos: [f32; 7],
-    tog_pos: [f32; 4],
+    tog_pos: [f32; 5],
     animating: bool,
     /// Esperando la combinacion del atajo (el atajo global queda suspendido).
     capturing: bool,
@@ -166,6 +167,9 @@ struct State {
     hotkey_error: Option<String>,
     /// Se cerro con Guardar (si no, al cerrar se vuelve al idioma activo).
     saved: bool,
+    /// Iniciar con Windows: en edicion y el actual (vive en el registro, no en el TOML).
+    startup: bool,
+    startup_live: bool,
 }
 
 thread_local! {
@@ -293,12 +297,14 @@ fn window_title() -> Vec<u16> {
     wide(tr("Clipper · Configuración", "Clipper · Settings"))
 }
 
-fn toggle_on(c: &Config, t: Tog) -> bool {
+fn toggle_on(st: &State, t: Tog) -> bool {
+    let c = &st.cfg;
     match t {
         Tog::Audio => c.audio,
         Tog::Mic => c.microphone,
         Tog::Denoise => c.mic_noise_suppression,
         Tog::Updates => c.check_updates,
+        Tog::Startup => st.startup,
     }
 }
 
@@ -417,19 +423,21 @@ unsafe fn create() -> windows::core::Result<()> {
         pressed: None,
         tracking: false,
         seg_pos: [-1.0; 7],
-        tog_pos: [0.0; 4],
+        tog_pos: [0.0; 5],
         animating: false,
         capturing: false,
         swallow_keyup: false,
         hotkey_error: None,
         saved: false,
+        startup: crate::autostart::is_enabled(),
+        startup_live: crate::autostart::is_enabled(),
     };
     // Arranca sin animacion: todo en su lugar.
     for g in GROUPS {
         st.seg_pos[g as usize] = selected(&st, g).map_or(-1.0, |i| i as f32);
     }
     for t in TOGGLES {
-        st.tog_pos[t as usize] = if toggle_on(&st.cfg, t) { 1.0 } else { 0.0 };
+        st.tog_pos[t as usize] = if toggle_on(&st, t) { 1.0 } else { 0.0 };
     }
     let dpi = st.dpi;
     STATE.with(|s| *s.borrow_mut() = Some(st));
@@ -589,7 +597,7 @@ unsafe fn draw(st: &mut State, p: &Painter) {
     let b_labels: Vec<String> = st.bitrates.iter().map(|&b| fmt_mbps(b)).collect();
     segmented(st, p, Group::Bitrate, &b_labels, rect(cx, row(5), cw, 30.0));
 
-    let rows = [tr("Idioma", "Language"), tr("Atajo", "Shortcut"), tr("Carpeta", "Folder"), tr("Actualizaciones", "Updates")];
+    let rows = [tr("Idioma", "Language"), tr("Atajo", "Shortcut"), tr("Inicio", "Startup"), tr("Actualizaciones", "Updates")];
     let (card, cx, cw) = list_card(p, f, "GENERAL", x, card.bottom + 18.0, LEFT_W, &rows);
     let row = |i: usize| card.top + 6.0 + i as f32 * ROW_H + 7.0;
     let lang_labels = ["Auto".to_string(), "English".to_string(), "Español".to_string()];
@@ -617,12 +625,16 @@ unsafe fn draw(st: &mut State, p: &Painter) {
     let hint = if st.capturing { tr("Esc cancela", "Esc cancels") } else { tr("clic para cambiar", "click to change") };
     p.text(hint, rect(r.right + 12.0, r.top, cw - (r.right - r.left) - 12.0, 30.0), &f.small, C_FAINT, 1.0, LEFT);
 
-    let br = rect(card.right - 16.0 - 84.0, row(2), 84.0, 30.0);
-    p.text(&st.cfg.output_dir.to_string_lossy(), rect(cx, row(2), cw - 96.0, 30.0), &f.body, C_TEXT, 0.92, LEFT);
-    let hov = st.hover == Some(Hit::Folder);
-    p.fill(br, 8.0, if hov { C_FIELD_HOVER } else { C_FIELD }, 1.0);
-    p.text(tr("Cambiar…", "Change…"), br, &f.body, C_TEXT, 1.0, CENTER);
-    st.hits.push((br, Hit::Folder));
+    // Iniciar con Windows.
+    toggle(st, p, Tog::Startup, cx, row(2) + 3.0, true);
+    p.text(
+        tr("Abrir Clipper al iniciar Windows", "Open Clipper when Windows starts"),
+        rect(cx + 56.0, row(2), cw - 56.0, 30.0),
+        &f.small,
+        C_DIM,
+        1.0,
+        LEFT,
+    );
 
     // Actualizaciones: automaticas (switch) + buscar ahora.
     toggle(st, p, Tog::Updates, cx, row(3) + 3.0, true);
@@ -636,13 +648,19 @@ unsafe fn draw(st: &mut State, p: &Painter) {
 
     // --- Columna derecha: Buffer + Audio + Memoria
     let x = RIGHT_X;
-    let rows = [tr("Segundos atrás", "Seconds back"), tr("Exacto", "Exact")];
+    let rows = [tr("Segundos atrás", "Seconds back"), tr("Exacto", "Exact"), tr("Carpeta", "Folder")];
     let (card, cx, cw) = list_card(p, f, "BUFFER", x, COLS_Y, RIGHT_W, &rows);
     let row = |i: usize| card.top + 6.0 + i as f32 * ROW_H + 7.0;
     let s_labels: Vec<String> = SECONDS.iter().map(|s| format!("{s} s")).collect();
     segmented(st, p, Group::Secs, &s_labels, rect(cx, row(0), cw, 30.0));
     stepper(st, p, Step::Secs, &format!("{} s", st.cfg.buffer_seconds), rect(cx, row(1), 130.0, 30.0));
     p.text(tr("de 5 a 600 s", "5 to 600 s"), rect(cx + 142.0, row(1), cw - 142.0, 30.0), &f.small, C_DIM, 1.0, LEFT);
+    let br = rect(card.right - 16.0 - 84.0, row(2), 84.0, 30.0);
+    p.text(&st.cfg.output_dir.to_string_lossy(), rect(cx, row(2), cw - 96.0, 30.0), &f.body, C_TEXT, 0.92, LEFT);
+    let hov = st.hover == Some(Hit::Folder);
+    p.fill(br, 8.0, if hov { C_FIELD_HOVER } else { C_FIELD }, 1.0);
+    p.text(tr("Cambiar…", "Change…"), br, &f.body, C_TEXT, 1.0, CENTER);
+    st.hits.push((br, Hit::Folder));
 
     let card = section(p, f, "AUDIO", x, card.bottom + 18.0, RIGHT_W, 3.0 * AUDIO_ROW_H + 12.0);
     let items = [
@@ -695,7 +713,7 @@ unsafe fn draw(st: &mut State, p: &Painter) {
 
     // --- Pie: estado de los cambios y botones
     let fy = WIN_H - MARGIN - 36.0;
-    let dirty = st.cfg != st.live;
+    let dirty = st.cfg != st.live || st.startup != st.startup_live;
     if let Some(err) = &st.hotkey_error {
         p.circle(MARGIN + 4.0, fy + 18.0, 3.5, C_WARN, 1.0);
         p.text(err, rect(MARGIN + 14.0, fy, 560.0, 36.0), &f.small, C_WARN, 1.0, LEFT);
@@ -859,7 +877,7 @@ fn step_anim(st: &mut State) -> bool {
         }
     }
     for t in TOGGLES {
-        let target = if toggle_on(&st.cfg, t) { 1.0 } else { 0.0 };
+        let target = if toggle_on(st, t) { 1.0 } else { 0.0 };
         let cur = &mut st.tog_pos[t as usize];
         if (*cur - target).abs() > 0.004 {
             *cur += (target - *cur) * 0.3;
@@ -938,6 +956,7 @@ unsafe fn activate(hwnd: HWND, hit: Hit) {
                     Tog::Mic => c.microphone = !c.microphone,
                     Tog::Denoise => c.mic_noise_suppression = !c.mic_noise_suppression,
                     Tog::Updates => c.check_updates = !c.check_updates,
+                    Tog::Startup => st.startup = !st.startup,
                 }
                 kick(st);
             });
@@ -1053,6 +1072,18 @@ unsafe fn save_and_close(hwnd: HWND) {
         });
         let _ = InvalidateRect(hwnd, None, false);
         return;
+    }
+    // Inicio con Windows: va directo al registro (no pasa por el hilo de control).
+    if let Some((want, live)) = with(|st| (st.startup, st.startup_live)) {
+        if want != live {
+            match crate::autostart::set(want) {
+                Ok(()) => crate::log!("iniciar con Windows: {want}"),
+                Err(e) => {
+                    crate::log!("no se pudo cambiar el inicio con Windows: {e}");
+                    ui::notify(tr("No se pudo cambiar el inicio con Windows", "Could not change start with Windows"), &e, false);
+                }
+            }
+        }
     }
     i18n::set(cfg.language);
     with(|st| st.saved = true);

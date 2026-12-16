@@ -48,6 +48,7 @@ english.LaunchClipper=Start Clipper now
 spanish.LaunchClipper=Iniciar Clipper ahora
 
 [Tasks]
+; En una actualizacion automatica no se toca: se respeta lo elegido en la app.
 Name: "startup"; Description: "{cm:StartupTask}"
 Name: "desktopicon"; Description: "{cm:CreateDesktopIcon}"; GroupDescription: "{cm:AdditionalIcons}"; Flags: unchecked
 
@@ -63,7 +64,7 @@ Name: "{autodesktop}\Clipper"; Filename: "{app}\clipper.exe"; Tasks: desktopicon
 [Registry]
 Root: HKCU; Subkey: "Software\Clipper"; ValueType: string; ValueName: "Language"; ValueData: "en"; Languages: english; Flags: uninsdeletekey
 Root: HKCU; Subkey: "Software\Clipper"; ValueType: string; ValueName: "Language"; ValueData: "es"; Languages: spanish; Flags: uninsdeletekey
-Root: HKCU; Subkey: "Software\Microsoft\Windows\CurrentVersion\Run"; ValueType: string; ValueName: "Clipper"; ValueData: """{app}\clipper.exe"""; Tasks: startup; Flags: uninsdeletevalue
+Root: HKCU; Subkey: "Software\Microsoft\Windows\CurrentVersion\Run"; ValueType: string; ValueName: "Clipper"; ValueData: """{app}\clipper.exe"""; Tasks: startup; Flags: uninsdeletevalue; Check: not IsUpdate
 
 [Run]
 Filename: "{app}\clipper.exe"; Description: "{cm:LaunchClipper}"; Flags: nowait postinstall skipifsilent
@@ -77,6 +78,13 @@ Filename: "{sys}\taskkill.exe"; Parameters: "/F /IM clipper.exe"; Flags: runhidd
 function IsUpdate: Boolean;
 begin
   Result := ExpandConstant('{param:UPDATE|0}') = '1';
+end;
+
+// "Iniciar con Windows" tambien se puede activar desde la app: al desinstalar se borra siempre.
+procedure CurUninstallStepChanged(CurUninstallStep: TUninstallStep);
+begin
+  if CurUninstallStep = usPostUninstall then
+    RegDeleteValue(HKEY_CURRENT_USER, 'Software\Microsoft\Windows\CurrentVersion\Run', 'Clipper');
 end;
 
 // Cierra Clipper si esta corriendo (es una app de bandeja: no tiene ventana que cerrar).

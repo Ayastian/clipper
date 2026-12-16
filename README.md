@@ -79,7 +79,8 @@ Clipper runs in the system tray.
 - **Alt+F10** (or *Save clip* in the tray menu) saves the last N seconds to the clips folder
   (by default `Videos\Clipper`). A small notification confirms it.
 - **Double-click** the tray icon, or choose *Settings…*, to change the source, quality,
-  seconds, audio, shortcut, language and folder. **Enter** saves, **Esc** closes.
+  seconds, folder, audio, shortcut, language, **start with Windows** and updates. **Enter**
+  saves, **Esc** closes.
 - **Shortcut:** click the field and press the combination. Use Ctrl, Alt or Win with any key;
   F1–F24, Pause and Scroll Lock also work on their own. If another app already owns the
   combination, Clipper tells you and keeps the old one.
