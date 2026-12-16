@@ -49,7 +49,7 @@ Used under the MIT License (the option chosen where a crate is dual-licensed):
 
 windows, windows-core, windows-implement, windows-interface, windows-link, windows-result,
 windows-strings, windows-targets, windows_x86_64_msvc (Microsoft) · serde, serde_core,
-serde_derive, serde_spanned · toml, toml_datetime, toml_edit, toml_write · winnow ·
+serde_derive, serde_spanned, serde_json, itoa, zmij · toml, toml_datetime, toml_edit, toml_write · winnow ·
 indexmap, hashbrown, equivalent · rustfft, realfft, easyfft, primal-check, strength_reduce,
 transpose · num-complex, num-integer, num-traits · parking_lot, parking_lot_core, lock_api,
 scopeguard · smallvec · once_cell · cfg-if · array-init · anymap3 · generic_singleton ·

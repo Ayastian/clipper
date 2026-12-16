@@ -11,6 +11,7 @@ mod pipeline;
 mod save;
 mod settings;
 mod ui;
+mod update;
 mod util;
 mod video;
 
@@ -43,7 +44,7 @@ fn main() {
 
     let cfg = config::Config::load();
     i18n::set(cfg.language);
-    log!("config: {cfg:?}");
+    log!("Clipper {} - config: {cfg:?}", update::CURRENT);
 
     unsafe {
         let _ = SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
@@ -56,6 +57,7 @@ fn main() {
     }
 
     let buffer_seconds = cfg.buffer_seconds;
+    let check_updates = cfg.check_updates;
     let hotkey = hotkey::display_str(&cfg.hotkey);
     // El pipeline vive en su propio hilo (MTA) para poder reiniciarlo en caliente.
     let tx = match pipeline::spawn(cfg) {
@@ -73,5 +75,8 @@ fn main() {
     };
     log!("listo");
     ui::notify(tr("Clipper activo", "Clipper is running"), &pipeline::ready_detail(buffer_seconds, &hotkey), true);
+    if check_updates {
+        update::spawn_check(false);
+    }
     ui::run(tx);
 }

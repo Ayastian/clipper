@@ -54,7 +54,7 @@ const C_KNOB_ON: u32 = 0xffffff;
 
 // Medidas en DIP (px a 96 dpi).
 const WIN_W: f32 = 884.0;
-const WIN_H: f32 = 648.0;
+const WIN_H: f32 = 692.0;
 const MARGIN: f32 = 24.0;
 const LEFT_W: f32 = 430.0;
 const GAP: f32 = 16.0;
@@ -96,7 +96,10 @@ enum Tog {
     Audio = 0,
     Mic = 1,
     Denoise = 2,
+    Updates = 3,
 }
+
+const TOGGLES: [Tog; 4] = [Tog::Audio, Tog::Mic, Tog::Denoise, Tog::Updates];
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 enum Step {
@@ -115,6 +118,8 @@ enum Hit {
     /// Campo del atajo: al hacer clic espera la combinacion de teclas.
     Hotkey,
     Folder,
+    /// Boton "Buscar ahora" (actualizaciones).
+    CheckUpdates,
     Save,
     Cancel,
 }
@@ -150,7 +155,7 @@ struct State {
     tracking: bool,
     /// Posicion animada del selector de cada grupo (indice como float; <0 = sin seleccion).
     seg_pos: [f32; 7],
-    tog_pos: [f32; 3],
+    tog_pos: [f32; 4],
     animating: bool,
     /// Esperando la combinacion del atajo (el atajo global queda suspendido).
     capturing: bool,
@@ -293,6 +298,7 @@ fn toggle_on(c: &Config, t: Tog) -> bool {
         Tog::Audio => c.audio,
         Tog::Mic => c.microphone,
         Tog::Denoise => c.mic_noise_suppression,
+        Tog::Updates => c.check_updates,
     }
 }
 
@@ -411,7 +417,7 @@ unsafe fn create() -> windows::core::Result<()> {
         pressed: None,
         tracking: false,
         seg_pos: [-1.0; 7],
-        tog_pos: [0.0; 3],
+        tog_pos: [0.0; 4],
         animating: false,
         capturing: false,
         swallow_keyup: false,
@@ -422,7 +428,7 @@ unsafe fn create() -> windows::core::Result<()> {
     for g in GROUPS {
         st.seg_pos[g as usize] = selected(&st, g).map_or(-1.0, |i| i as f32);
     }
-    for t in [Tog::Audio, Tog::Mic, Tog::Denoise] {
+    for t in TOGGLES {
         st.tog_pos[t as usize] = if toggle_on(&st.cfg, t) { 1.0 } else { 0.0 };
     }
     let dpi = st.dpi;
@@ -583,7 +589,7 @@ unsafe fn draw(st: &mut State, p: &Painter) {
     let b_labels: Vec<String> = st.bitrates.iter().map(|&b| fmt_mbps(b)).collect();
     segmented(st, p, Group::Bitrate, &b_labels, rect(cx, row(5), cw, 30.0));
 
-    let rows = [tr("Idioma", "Language"), tr("Atajo", "Shortcut"), tr("Carpeta", "Folder")];
+    let rows = [tr("Idioma", "Language"), tr("Atajo", "Shortcut"), tr("Carpeta", "Folder"), tr("Actualizaciones", "Updates")];
     let (card, cx, cw) = list_card(p, f, "GENERAL", x, card.bottom + 18.0, LEFT_W, &rows);
     let row = |i: usize| card.top + 6.0 + i as f32 * ROW_H + 7.0;
     let lang_labels = ["Auto".to_string(), "English".to_string(), "Español".to_string()];
@@ -617,6 +623,16 @@ unsafe fn draw(st: &mut State, p: &Painter) {
     p.fill(br, 8.0, if hov { C_FIELD_HOVER } else { C_FIELD }, 1.0);
     p.text(tr("Cambiar…", "Change…"), br, &f.body, C_TEXT, 1.0, CENTER);
     st.hits.push((br, Hit::Folder));
+
+    // Actualizaciones: automaticas (switch) + buscar ahora.
+    toggle(st, p, Tog::Updates, cx, row(3) + 3.0, true);
+    let auto = if st.cfg.check_updates { tr("Automáticas", "Automatic") } else { tr("Manuales", "Manual") };
+    p.text(&format!("{auto} · v{}", crate::update::CURRENT), rect(cx + 56.0, row(3), cw - 56.0 - 112.0, 30.0), &f.small, C_DIM, 1.0, LEFT);
+    let ub = rect(card.right - 16.0 - 104.0, row(3), 104.0, 30.0);
+    let hov = st.hover == Some(Hit::CheckUpdates);
+    p.fill(ub, 8.0, if hov { C_FIELD_HOVER } else { C_FIELD }, 1.0);
+    p.text(tr("Buscar ahora", "Check now"), ub, &f.body, C_TEXT, 1.0, CENTER);
+    st.hits.push((ub, Hit::CheckUpdates));
 
     // --- Columna derecha: Buffer + Audio + Memoria
     let x = RIGHT_X;
@@ -842,7 +858,7 @@ fn step_anim(st: &mut State) -> bool {
             *cur = target;
         }
     }
-    for t in [Tog::Audio, Tog::Mic, Tog::Denoise] {
+    for t in TOGGLES {
         let target = if toggle_on(&st.cfg, t) { 1.0 } else { 0.0 };
         let cur = &mut st.tog_pos[t as usize];
         if (*cur - target).abs() > 0.004 {
@@ -888,6 +904,7 @@ unsafe fn activate(hwnd: HWND, hit: Hit) {
         Hit::Hotkey => {}
         Hit::Source => pick_source(hwnd),
         Hit::Folder => browse(hwnd),
+        Hit::CheckUpdates => crate::update::spawn_check(true),
         Hit::Save => save_and_close(hwnd),
         Hit::Cancel => {
             let _ = DestroyWindow(hwnd);
@@ -920,6 +937,7 @@ unsafe fn activate(hwnd: HWND, hit: Hit) {
                     Tog::Audio => c.audio = !c.audio,
                     Tog::Mic => c.microphone = !c.microphone,
                     Tog::Denoise => c.mic_noise_suppression = !c.mic_noise_suppression,
+                    Tog::Updates => c.check_updates = !c.check_updates,
                 }
                 kick(st);
             });

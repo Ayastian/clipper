@@ -24,6 +24,8 @@ const CMD_SAVE: usize = 100;
 const CMD_OPEN: usize = 101;
 const CMD_CONFIG: usize = 102;
 const CMD_EXIT: usize = 103;
+const CMD_UPDATE: usize = 104;
+const CMD_CHECK: usize = 105;
 const OVERLAY_W: i32 = 360;
 const OVERLAY_H: i32 = 64;
 
@@ -252,9 +254,28 @@ fn open_output_dir() {
 }
 
 fn open_path(p: &std::path::Path) {
-    let w = wide(&p.to_string_lossy());
+    open_url(&p.to_string_lossy());
+}
+
+/// Abre una carpeta o una URL con la app predeterminada.
+pub fn open_url(target: &str) {
+    let w = wide(target);
     unsafe {
         ShellExecuteW(None, w!("open"), PCWSTR(w.as_ptr()), None, None, SW_SHOWNORMAL);
+    }
+}
+
+/// Pregunta si instalar la actualizacion encontrada (desde cualquier hilo).
+pub fn request_update_prompt() {
+    unsafe {
+        let _ = PostMessageW(main_hwnd(), WM_COMMAND, WPARAM(CMD_UPDATE), LPARAM(0));
+    }
+}
+
+/// Cierra la app (desde cualquier hilo).
+pub fn quit() {
+    unsafe {
+        let _ = PostMessageW(main_hwnd(), WM_COMMAND, WPARAM(CMD_EXIT), LPARAM(0));
     }
 }
 
@@ -278,6 +299,8 @@ unsafe extern "system" fn main_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM
                 CMD_SAVE => request_save(),
                 CMD_OPEN => open_output_dir(),
                 CMD_CONFIG => crate::settings::open(),
+                CMD_UPDATE => crate::update::prompt(hwnd),
+                CMD_CHECK => crate::update::spawn_check(true),
                 CMD_EXIT => PostQuitMessage(0),
                 _ => {}
             }
@@ -303,9 +326,19 @@ unsafe fn show_menu(hwnd: HWND) {
     let open = wide(tr("Abrir carpeta de clips", "Open clips folder"));
     let config = wide(tr("Configuración…", "Settings…"));
     let exit = wide(tr("Salir", "Exit"));
+    let update = crate::update::available();
+    if let Some(u) = &update {
+        let t = wide(&format!("{} v{}…", tr("Actualizar a", "Update to"), u.version));
+        let _ = AppendMenuW(menu, MF_STRING, CMD_UPDATE, PCWSTR(t.as_ptr()));
+        let _ = AppendMenuW(menu, MF_SEPARATOR, 0, None);
+    }
     let _ = AppendMenuW(menu, MF_STRING, CMD_SAVE, PCWSTR(save.as_ptr()));
     let _ = AppendMenuW(menu, MF_STRING, CMD_OPEN, PCWSTR(open.as_ptr()));
     let _ = AppendMenuW(menu, MF_STRING, CMD_CONFIG, PCWSTR(config.as_ptr()));
+    if update.is_none() {
+        let t = wide(tr("Buscar actualizaciones", "Check for updates"));
+        let _ = AppendMenuW(menu, MF_STRING, CMD_CHECK, PCWSTR(t.as_ptr()));
+    }
     let _ = SetMenuDefaultItem(menu, CMD_CONFIG as u32, 0);
     let _ = AppendMenuW(menu, MF_SEPARATOR, 0, None);
     let _ = AppendMenuW(menu, MF_STRING, CMD_EXIT, PCWSTR(exit.as_ptr()));

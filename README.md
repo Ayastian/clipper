@@ -45,6 +45,8 @@ without running a full recording suite in the background.
 - **Settings applied on the fly**: changes take effect in about 300 ms without restarting the
   app. The settings window only exists while it's open.
 - **Configurable shortcut** and an **English / Spanish** interface.
+- **Automatic updates** (optional): checks GitHub on startup, verifies the installer's
+  SHA-256 and updates itself.
 
 ## Install
 
@@ -83,6 +85,16 @@ Clipper runs in the system tray.
   combination, Clipper tells you and keeps the old one.
 - Log file: `%APPDATA%\Clipper\clipper.log`.
 
+### Updates
+
+With **automatic updates** on (the default, under Settings → General), Clipper checks the latest
+GitHub release a few seconds after starting. If there's a newer version, it downloads the
+installer, checks it against the release's `SHA256SUMS.txt`, installs it silently and reopens.
+This only happens at startup, while the buffer is still nearly empty, so it never costs you a
+clip. **Check now** (in Settings or the tray menu) asks before installing. The portable version
+can't update itself, so it offers to open the download page instead. The only request Clipper
+makes is to `api.github.com` and the release downloads, and it sends no data about you.
+
 ## Configuration
 
 Everything in the settings window is stored in `%APPDATA%\Clipper\config.toml`, which you can
@@ -108,6 +120,7 @@ also edit by hand (restart Clipper afterwards).
 | `max_buffer_mb` | 1024 | RAM cap for the buffer. If it's reached, the saved window gets shorter |
 | `hotkey` | `"Alt+F10"` | e.g. `"Ctrl+Shift+F9"`, `"F8"` |
 | `language` | `"auto"` | `"auto"` (installer choice, then Windows language), `"en"` or `"es"` |
+| `check_updates` | true | Check for updates and install them automatically on startup |
 
 ## How it works
 

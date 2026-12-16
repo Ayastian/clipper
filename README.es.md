@@ -45,6 +45,8 @@ una suite de grabación completa corriendo de fondo.
 - **Configuración en caliente.** Los cambios se aplican en ~300 ms sin reiniciar la app, y la
   ventana de configuración solo existe mientras está abierta.
 - **Atajo configurable** e interfaz en **español / inglés**.
+- **Actualizaciones automáticas** (opcionales): busca en GitHub al iniciar, verifica el
+  SHA-256 del instalador y se actualiza solo.
 
 ## Instalación
 
@@ -85,6 +87,17 @@ Clipper vive en la bandeja del sistema.
   esa combinación, Clipper te avisa y mantiene la anterior.
 - Log: `%APPDATA%\Clipper\clipper.log`.
 
+### Actualizaciones
+
+Con las **actualizaciones automáticas** activadas (vienen así por defecto, en Configuración →
+General), Clipper consulta el último release de GitHub unos segundos después de iniciar. Si
+hay una versión nueva, descarga el instalador, lo compara con el `SHA256SUMS.txt` del release,
+lo instala en silencio y se vuelve a abrir. Lo hace solo al iniciar, cuando el buffer casi no
+tiene nada, así que nunca te hace perder un clip. **Buscar ahora** (en Configuración o en la
+bandeja) pregunta antes de instalar. La versión portable no se puede actualizar sola, así que
+ofrece abrir la página de descarga. Clipper solo se conecta a `api.github.com` y a las
+descargas del release, y no envía ningún dato tuyo.
+
 ## Configuración
 
 Todo lo de la ventana se guarda en `%APPDATA%\Clipper\config.toml`, que también se puede
@@ -110,6 +123,7 @@ editar a mano (y después reiniciar Clipper).
 | `max_buffer_mb` | 1024 | Tope de RAM del buffer. Si se alcanza, el clip guardado se acorta |
 | `hotkey` | `"Alt+F10"` | ej. `"Ctrl+Shift+F9"`, `"F8"` |
 | `language` | `"auto"` | `"auto"` (lo elegido al instalar y si no el idioma de Windows), `"en"` o `"es"` |
+| `check_updates` | true | Buscar actualizaciones e instalarlas solas al iniciar |
 
 ## Cómo funciona
 

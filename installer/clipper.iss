@@ -67,11 +67,18 @@ Root: HKCU; Subkey: "Software\Microsoft\Windows\CurrentVersion\Run"; ValueType: 
 
 [Run]
 Filename: "{app}\clipper.exe"; Description: "{cm:LaunchClipper}"; Flags: nowait postinstall skipifsilent
+; Actualizacion automatica (Clipper ejecuta el Setup con /SILENT /UPDATE=1): se vuelve a abrir.
+Filename: "{app}\clipper.exe"; Flags: nowait; Check: IsUpdate
 
 [UninstallRun]
 Filename: "{sys}\taskkill.exe"; Parameters: "/F /IM clipper.exe"; Flags: runhidden; RunOnceId: "KillClipper"
 
 [Code]
+function IsUpdate: Boolean;
+begin
+  Result := ExpandConstant('{param:UPDATE|0}') = '1';
+end;
+
 // Cierra Clipper si esta corriendo (es una app de bandeja: no tiene ventana que cerrar).
 function PrepareToInstall(var NeedsRestart: Boolean): String;
 var

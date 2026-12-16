@@ -69,6 +69,8 @@ pub struct Config {
     pub hotkey: String,
     /// Idioma de la interfaz: "auto", "en" o "es".
     pub language: Lang,
+    /// Buscar una version nueva en GitHub al iniciar.
+    pub check_updates: bool,
 }
 
 impl Default for Config {
@@ -93,6 +95,7 @@ impl Default for Config {
             max_buffer_mb: 1024,
             hotkey: crate::hotkey::DEFAULT.to_string(),
             language: Lang::Auto,
+            check_updates: true,
         }
     }
 }
@@ -177,6 +180,7 @@ impl Config {
         let mut a = self.clone();
         a.hotkey = other.hotkey.clone();
         a.language = other.language;
+        a.check_updates = other.check_updates;
         a == *other
     }
 
