@@ -1,0 +1,284 @@
+//! Icono en la bandeja, hotkey global (Alt+F10) y aviso flotante tipo "OBS notifier".
+
+use std::sync::mpsc::Sender;
+use std::sync::{Mutex, OnceLock};
+use windows::core::{w, PCWSTR};
+use windows::Win32::Foundation::*;
+use windows::Win32::Graphics::Gdi::*;
+use windows::Win32::System::LibraryLoader::GetModuleHandleW;
+use windows::Win32::UI::Input::KeyboardAndMouse::{RegisterHotKey, MOD_ALT, MOD_NOREPEAT, VK_F10};
+use windows::Win32::UI::Shell::*;
+use windows::Win32::UI::WindowsAndMessaging::*;
+
+pub const WM_TRAY: u32 = WM_APP + 1;
+pub const WM_NOTIFY_RESULT: u32 = WM_APP + 2;
+const HOTKEY_ID: i32 = 1;
+const TIMER_HIDE: usize = 1;
+const CMD_SAVE: usize = 100;
+const CMD_OPEN: usize = 101;
+const CMD_CONFIG: usize = 102;
+const CMD_EXIT: usize = 103;
+const OVERLAY_W: i32 = 360;
+const OVERLAY_H: i32 = 64;
+
+pub enum Request {
+    Save,
+}
+
+struct UiState {
+    tx: Sender<Request>,
+    overlay: HWND,
+    output_dir: std::path::PathBuf,
+}
+unsafe impl Send for UiState {}
+
+static STATE: OnceLock<Mutex<UiState>> = OnceLock::new();
+/// Texto actual del aviso: (titulo, detalle, exito).
+static MESSAGE: Mutex<(String, String, bool)> = Mutex::new((String::new(), String::new(), true));
+static MAIN_HWND: OnceLock<isize> = OnceLock::new();
+
+fn wide(s: &str) -> Vec<u16> {
+    s.encode_utf16().chain(std::iter::once(0)).collect()
+}
+
+/// Muestra el aviso desde cualquier hilo.
+pub fn notify(title: &str, detail: &str, ok: bool) {
+    *MESSAGE.lock().unwrap() = (title.to_string(), detail.to_string(), ok);
+    if let Some(&h) = MAIN_HWND.get() {
+        unsafe {
+            let _ = PostMessageW(HWND(h as *mut _), WM_NOTIFY_RESULT, WPARAM(0), LPARAM(0));
+        }
+    }
+}
+
+pub fn error_box(text: &str) {
+    let t = wide(text);
+    unsafe {
+        MessageBoxW(None, PCWSTR(t.as_ptr()), w!("Clipper"), MB_ICONERROR | MB_OK);
+    }
+}
+
+/// Crea las ventanas, registra la hotkey y corre el bucle de mensajes (no retorna).
+pub fn run(tx: Sender<Request>, output_dir: std::path::PathBuf, tooltip: &str) -> ! {
+    unsafe {
+        let hinst: HINSTANCE = GetModuleHandleW(None).unwrap().into();
+
+        let wc = WNDCLASSW {
+            lpfnWndProc: Some(main_proc),
+            hInstance: hinst,
+            lpszClassName: w!("ClipperMain"),
+            ..Default::default()
+        };
+        RegisterClassW(&wc);
+        let ow = WNDCLASSW {
+            lpfnWndProc: Some(overlay_proc),
+            hInstance: hinst,
+            lpszClassName: w!("ClipperOverlay"),
+            hCursor: LoadCursorW(None, IDC_ARROW).unwrap_or_default(),
+            ..Default::default()
+        };
+        RegisterClassW(&ow);
+
+        let main = CreateWindowExW(
+            WINDOW_EX_STYLE(0),
+            w!("ClipperMain"),
+            w!("Clipper"),
+            WINDOW_STYLE(0),
+            0, 0, 0, 0,
+            None, // ventana oculta normal (no message-only) para que el menu de la bandeja se cierre bien
+            None,
+            hinst,
+            None,
+        )
+        .expect("ventana principal");
+        let _ = MAIN_HWND.set(main.0 as isize);
+
+        let overlay = CreateWindowExW(
+            WS_EX_TOPMOST | WS_EX_TOOLWINDOW | WS_EX_LAYERED | WS_EX_TRANSPARENT | WS_EX_NOACTIVATE,
+            w!("ClipperOverlay"),
+            w!(""),
+            WS_POPUP,
+            0, 0, OVERLAY_W, OVERLAY_H,
+            None,
+            None,
+            hinst,
+            None,
+        )
+        .expect("ventana overlay");
+        let _ = SetLayeredWindowAttributes(overlay, COLORREF(0), 235, LWA_ALPHA);
+
+        let _ = STATE.set(Mutex::new(UiState { tx, overlay, output_dir }));
+        // Aviso pendiente de antes de que existiera la ventana (ej. "Clipper activo").
+        if !MESSAGE.lock().unwrap().0.is_empty() {
+            show_overlay();
+        }
+
+        // Tray
+        let mut nid = NOTIFYICONDATAW {
+            cbSize: std::mem::size_of::<NOTIFYICONDATAW>() as u32,
+            hWnd: main,
+            uID: 1,
+            uFlags: NIF_ICON | NIF_MESSAGE | NIF_TIP,
+            uCallbackMessage: WM_TRAY,
+            hIcon: load_app_icon(hinst),
+            ..Default::default()
+        };
+        let tip = wide(tooltip);
+        let n = tip.len().min(nid.szTip.len() - 1);
+        nid.szTip[..n].copy_from_slice(&tip[..n]);
+        let _ = Shell_NotifyIconW(NIM_ADD, &nid);
+
+        if RegisterHotKey(main, HOTKEY_ID, MOD_ALT | MOD_NOREPEAT, VK_F10.0 as u32).is_err() {
+            crate::log!("no se pudo registrar Alt+F10 (otra app la usa, ej. Adrenalin / NVIDIA)");
+            notify("Alt+F10 ocupado", "Otra app usa la hotkey. Usa el menu de la bandeja.", false);
+        }
+
+        let mut msg = MSG::default();
+        while GetMessageW(&mut msg, None, 0, 0).as_bool() {
+            let _ = TranslateMessage(&msg);
+            DispatchMessageW(&msg);
+        }
+        let _ = Shell_NotifyIconW(NIM_DELETE, &nid);
+        std::process::exit(0);
+    }
+}
+
+unsafe fn load_app_icon(hinst: HINSTANCE) -> HICON {
+    // Icono embebido (resource id 1) si existe; si no, el generico.
+    LoadIconW(hinst, PCWSTR(1 as *const u16))
+        .or_else(|_| LoadIconW(None, IDI_APPLICATION))
+        .unwrap_or_default()
+}
+
+fn request_save() {
+    if let Some(s) = STATE.get() {
+        let _ = s.lock().unwrap().tx.send(Request::Save);
+    }
+}
+
+fn open_path(p: &std::path::Path) {
+    let w = wide(&p.to_string_lossy());
+    unsafe {
+        ShellExecuteW(None, w!("open"), PCWSTR(w.as_ptr()), None, None, SW_SHOWNORMAL);
+    }
+}
+
+unsafe extern "system" fn main_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRESULT {
+    match msg {
+        WM_HOTKEY if wp.0 as i32 == HOTKEY_ID => {
+            request_save();
+            LRESULT(0)
+        }
+        WM_TRAY => {
+            let ev = (lp.0 & 0xffff) as u32;
+            if ev == WM_RBUTTONUP || ev == WM_CONTEXTMENU {
+                show_menu(hwnd);
+            } else if ev == WM_LBUTTONDBLCLK {
+                if let Some(s) = STATE.get() {
+                    let dir = s.lock().unwrap().output_dir.clone();
+                    open_path(&dir);
+                }
+            }
+            LRESULT(0)
+        }
+        WM_COMMAND => {
+            match wp.0 & 0xffff {
+                CMD_SAVE => request_save(),
+                CMD_OPEN => {
+                    if let Some(s) = STATE.get() {
+                        let dir = s.lock().unwrap().output_dir.clone();
+                        open_path(&dir);
+                    }
+                }
+                CMD_CONFIG => open_path(&crate::config::config_path()),
+                CMD_EXIT => PostQuitMessage(0),
+                _ => {}
+            }
+            LRESULT(0)
+        }
+        WM_NOTIFY_RESULT => {
+            show_overlay();
+            LRESULT(0)
+        }
+        _ => DefWindowProcW(hwnd, msg, wp, lp),
+    }
+}
+
+unsafe fn show_menu(hwnd: HWND) {
+    let menu = CreatePopupMenu().unwrap();
+    let _ = AppendMenuW(menu, MF_STRING, CMD_SAVE, w!("Guardar clip\tAlt+F10"));
+    let _ = AppendMenuW(menu, MF_STRING, CMD_OPEN, w!("Abrir carpeta de clips"));
+    let _ = AppendMenuW(menu, MF_STRING, CMD_CONFIG, w!("Editar configuracion (reiniciar para aplicar)"));
+    let _ = AppendMenuW(menu, MF_SEPARATOR, 0, None);
+    let _ = AppendMenuW(menu, MF_STRING, CMD_EXIT, w!("Salir"));
+    let mut pt = POINT::default();
+    let _ = GetCursorPos(&mut pt);
+    let _ = SetForegroundWindow(hwnd);
+    let _ = TrackPopupMenu(menu, TPM_RIGHTBUTTON | TPM_BOTTOMALIGN, pt.x, pt.y, 0, hwnd, None);
+    let _ = DestroyMenu(menu);
+}
+
+unsafe fn show_overlay() {
+    let Some(s) = STATE.get() else { return };
+    let overlay = s.lock().unwrap().overlay;
+    // Esquina inferior derecha del area de trabajo del monitor principal.
+    let mut wa = RECT::default();
+    let _ = SystemParametersInfoW(SPI_GETWORKAREA, 0, Some(&mut wa as *mut _ as *mut _), SYSTEM_PARAMETERS_INFO_UPDATE_FLAGS(0));
+    let x = wa.right - OVERLAY_W - 16;
+    let y = wa.bottom - OVERLAY_H - 16;
+    let _ = SetWindowPos(overlay, HWND_TOPMOST, x, y, OVERLAY_W, OVERLAY_H, SWP_NOACTIVATE | SWP_SHOWWINDOW);
+    let _ = InvalidateRect(overlay, None, true);
+    let _ = UpdateWindow(overlay);
+    SetTimer(overlay, TIMER_HIDE, 2800, None);
+}
+
+unsafe extern "system" fn overlay_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRESULT {
+    match msg {
+        WM_TIMER => {
+            let _ = KillTimer(hwnd, TIMER_HIDE);
+            let _ = ShowWindow(hwnd, SW_HIDE);
+            LRESULT(0)
+        }
+        WM_PAINT => {
+            let mut ps = PAINTSTRUCT::default();
+            let hdc = BeginPaint(hwnd, &mut ps);
+            let mut rc = RECT::default();
+            let _ = GetClientRect(hwnd, &mut rc);
+            let (title, detail, ok) = MESSAGE.lock().unwrap().clone();
+
+            let bg = CreateSolidBrush(COLORREF(0x00201c1c));
+            FillRect(hdc, &rc, bg);
+            let _ = DeleteObject(bg);
+            // Barra de color a la izquierda: verde ok, rojo error.
+            let accent = CreateSolidBrush(if ok { COLORREF(0x0050c878) } else { COLORREF(0x004040e0) });
+            let bar = RECT { left: 0, top: 0, right: 6, bottom: rc.bottom };
+            FillRect(hdc, &bar, accent);
+            let _ = DeleteObject(accent);
+
+            SetBkMode(hdc, TRANSPARENT);
+            let f1 = CreateFontW(22, 0, 0, 0, FW_SEMIBOLD.0 as i32, 0, 0, 0, DEFAULT_CHARSET.0 as u32, OUT_DEFAULT_PRECIS.0 as u32, CLIP_DEFAULT_PRECIS.0 as u32, CLEARTYPE_QUALITY.0 as u32, 0, w!("Segoe UI"));
+            let f2 = CreateFontW(16, 0, 0, 0, FW_NORMAL.0 as i32, 0, 0, 0, DEFAULT_CHARSET.0 as u32, OUT_DEFAULT_PRECIS.0 as u32, CLIP_DEFAULT_PRECIS.0 as u32, CLEARTYPE_QUALITY.0 as u32, 0, w!("Segoe UI"));
+
+            let old = SelectObject(hdc, f1);
+            SetTextColor(hdc, COLORREF(0x00ffffff));
+            let mut t = wide(&title);
+            t.pop();
+            let mut r1 = RECT { left: 20, top: 8, right: rc.right - 10, bottom: 34 };
+            DrawTextW(hdc, &mut t, &mut r1, DT_LEFT | DT_SINGLELINE | DT_END_ELLIPSIS);
+
+            SelectObject(hdc, f2);
+            SetTextColor(hdc, COLORREF(0x00c8c8c8));
+            let mut d = wide(&detail);
+            d.pop();
+            let mut r2 = RECT { left: 20, top: 36, right: rc.right - 10, bottom: rc.bottom - 6 };
+            DrawTextW(hdc, &mut d, &mut r2, DT_LEFT | DT_SINGLELINE | DT_PATH_ELLIPSIS);
+
+            SelectObject(hdc, old);
+            let _ = DeleteObject(f1);
+            let _ = DeleteObject(f2);
+            let _ = EndPaint(hwnd, &ps);
+            LRESULT(0)
+        }
+        _ => DefWindowProcW(hwnd, msg, wp, lp),
+    }
+}
