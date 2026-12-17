@@ -38,6 +38,8 @@ una suite de grabación completa corriendo de fondo.
 - **Captura de monitor o de ventana.** La ventana se puede redimensionar (se agregan bandas
   negras) o cerrar: Clipper conserva el buffer y la retoma cuando vuelve a abrirse.
 - **Audio del sistema + micrófono** mezclados en una pista AAC, cada uno con su switch.
+- **Audio por app.** Elige qué apps se graban (por ejemplo el juego y Discord, pero no tu
+  música) en una ventana tipo mezclador. Cada app se recuerda, aunque esté cerrada.
 - **Supresión de ruido RNNoise** en el micrófono: saca clics, tecleo y ventilador por
   alrededor del 2 % de un núcleo.
 - **Liviano.** Un solo exe de ~1,8 MB sin dependencias. El buffer guarda paquetes ya
@@ -83,6 +85,10 @@ Clipper vive en la bandeja del sistema.
 - **Doble clic** en el icono, o *Configuración…*, para cambiar fuente, calidad, segundos,
   carpeta, audio, atajo, idioma, **iniciar con Windows** y actualizaciones. **Enter** guarda
   y **Esc** cierra.
+- **Audio de apps:** el botón de ecualizador al lado de *Audio del sistema* abre una ventana
+  con una columna por app. Desmarca las que no quieres en tus clips. Las apps que todavía no
+  elegiste siguen la columna *Apps nuevas*, y una app desmarcada sigue sin grabarse cuando
+  vuelves a abrirla. Los cambios se aplican sin reiniciar la captura.
 - **Atajo:** haz clic en el campo y presiona la combinación. Puedes usar Ctrl, Alt o Win con
   cualquier tecla; F1–F24, Pausa y Bloq Despl también funcionan solas. Si otra app ya usa
   esa combinación, Clipper te avisa y mantiene la anterior.
@@ -125,6 +131,8 @@ editar a mano (y después reiniciar Clipper).
 | `hotkey` | `"Alt+F10"` | ej. `"Ctrl+Shift+F9"`, `"F8"` |
 | `language` | `"auto"` | `"auto"` (lo elegido al instalar y si no el idioma de Windows), `"en"` o `"es"` |
 | `check_updates` | true | Buscar actualizaciones e instalarlas solas al iniciar |
+| `audio_new_apps` | true | Grabar las apps que no están en `audio_apps` |
+| `audio_apps` | (ninguna) | Lo elegido por app, lo escribe la ventana Audio de apps: `exe`, `name`, `path`, `record` |
 
 ## Cómo funciona
 
@@ -141,6 +149,11 @@ Hilos: `ui` (bandeja, atajo, aviso y ventana de configuración en un solo bucle 
 `audio`. El video va en VBR con pico 2×, así que las escenas muy movidas reciben más bits;
 `max_buffer_mb` es el tope absoluto. La ventana de configuración se dibuja con
 Direct2D/DirectWrite y libera todo lo que crea al cerrarse.
+
+Con todas las apps marcadas, el audio del sistema es un solo loopback de toda la salida. Si
+dejas alguna afuera, Clipper pasa a la API de loopback por aplicación de Windows: una captura
+por cada app que se graba, revisada cada segundo para sumar o quitar las apps que se abren o
+cierran. Si vuelves a marcar todas, regresa al loopback único.
 
 ## Compilar
 

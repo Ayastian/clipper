@@ -220,7 +220,7 @@ impl Denoiser {
 
 /// Una entrada WASAPI (loopback del sistema o microfono) convertida a estereo f32 48 kHz.
 struct Input {
-    name: &'static str,
+    name: String,
     client: IAudioClient,
     capture: IAudioCaptureClient,
     fmt: SampleFmt,
@@ -231,6 +231,8 @@ struct Input {
     scratch: Vec<[f32; 2]>,
     resampled: Vec<[f32; 2]>,
     denoiser: Option<Denoiser>,
+    /// Event handle of a process loopback stream (closed on drop).
+    event: Option<windows::Win32::Foundation::HANDLE>,
 }
 
 impl Input {
@@ -271,7 +273,7 @@ impl Input {
         client.Start()?;
         let resampler = (in_rate != RATE).then(|| Resampler { step: in_rate as f64 / RATE as f64, pos: 0.0, prev: [0.0; 2] });
         Ok(Input {
-            name,
+            name: name.to_string(),
             client,
             capture,
             fmt,
@@ -282,7 +284,45 @@ impl Input {
             scratch: Vec::new(),
             resampled: Vec::new(),
             denoiser: denoise.then(Denoiser::new),
+            event: None,
         })
+    }
+
+    /// Audio of one process tree (per-app mode). The process loopback has no mix format:
+    /// Windows converts to the format we ask for, 48 kHz stereo float.
+    unsafe fn open_app(pid: u32, exe: &str) -> Result<Input> {
+        use windows::Win32::System::Threading::CreateEventW;
+        let client = crate::app_audio::activate_process_loopback(pid)?;
+        let wf = WAVEFORMATEX {
+            wFormatTag: WAVE_FORMAT_IEEE_FLOAT as u16,
+            nChannels: CH as u16,
+            nSamplesPerSec: RATE,
+            nAvgBytesPerSec: RATE * CH * 4,
+            nBlockAlign: (CH * 4) as u16,
+            wBitsPerSample: 32,
+            cbSize: 0,
+        };
+        let flags = AUDCLNT_STREAMFLAGS_LOOPBACK | AUDCLNT_STREAMFLAGS_EVENTCALLBACK | AUDCLNT_STREAMFLAGS_AUTOCONVERTPCM;
+        client.Initialize(AUDCLNT_SHAREMODE_SHARED, flags, 2_000_000, 0, &wf, None)?;
+        // This stream type must be event-driven. We still poll; the event just has to exist.
+        let event = CreateEventW(None, false, false, None)?;
+        let input = Input {
+            name: format!("{exe} ({pid})"),
+            capture: client.GetService()?,
+            client,
+            fmt: SampleFmt::F32,
+            channels: CH as usize,
+            resampler: None,
+            queue: VecDeque::with_capacity(RATE as usize),
+            gain: 1.0,
+            scratch: Vec::new(),
+            resampled: Vec::new(),
+            denoiser: None,
+            event: Some(event),
+        };
+        input.client.SetEventHandle(event)?;
+        input.client.Start()?;
+        Ok(input)
     }
 
     /// Lee todo lo que entrego el dispositivo y lo agrega a la cola (48 kHz estereo).
@@ -336,6 +376,9 @@ impl Drop for Input {
     fn drop(&mut self) {
         unsafe {
             let _ = self.client.Stop();
+            if let Some(e) = self.event.take() {
+                let _ = windows::Win32::Foundation::CloseHandle(e);
+            }
         }
     }
 }
@@ -346,18 +389,20 @@ fn run(cfg: &Config, ring: &SharedRing, stop: &AtomicBool) -> Result<()> {
         ring.lock().unwrap().audio_type = Some(blob_of(&aac_type)?);
 
         let enumerator: IMMDeviceEnumerator = CoCreateInstance(&MMDeviceEnumerator, None, CLSCTX_ALL)?;
-        let mut inputs: Vec<Input> = Vec::new();
+        let mut system = SystemAudio::default();
         if cfg.audio {
-            inputs.push(Input::open(&enumerator, "sistema", eRender, 1.0, false)?);
+            system.sync(&enumerator, cfg)?;
         }
+        let mut inputs: Vec<Input> = Vec::new();
         if cfg.microphone {
             match Input::open(&enumerator, "microfono", eCapture, cfg.mic_gain, cfg.mic_noise_suppression) {
                 Ok(i) => inputs.push(i),
                 // Sin microfono se sigue con el audio del sistema (si no hay nada, se reintenta).
-                Err(e) if !inputs.is_empty() => crate::log!("audio: no se pudo abrir el microfono: {e}"),
+                Err(e) if cfg.audio => crate::log!("audio: no se pudo abrir el microfono: {e}"),
                 Err(e) => return Err(e),
             }
         }
+        let mut ticks: u32 = 0;
 
         let keep = cfg.buffer_seconds as i64 * 10_000_000;
         let frame_hns = AAC_FRAME as i64 * 10_000_000 / RATE as i64;
@@ -372,6 +417,12 @@ fn run(cfg: &Config, ring: &SharedRing, stop: &AtomicBool) -> Result<()> {
 
         while !stop.load(Ordering::Relaxed) {
             std::thread::sleep(Duration::from_millis(10));
+            // Every second: follow the per-app choices and the apps that open or close.
+            ticks += 1;
+            if cfg.audio && ticks % 100 == 0 {
+                system.sync(&enumerator, &crate::pipeline::current_config())?;
+            }
+            system.drain()?;
             for i in inputs.iter_mut() {
                 i.drain()?;
             }
@@ -385,7 +436,7 @@ fn run(cfg: &Config, ring: &SharedRing, stop: &AtomicBool) -> Result<()> {
                 for _ in 0..n {
                     let mut l = 0.0f32;
                     let mut r = 0.0f32;
-                    for i in inputs.iter_mut() {
+                    for i in system.inputs_mut().chain(inputs.iter_mut()) {
                         if let Some([a, b]) = i.queue.pop_front() {
                             l += a;
                             r += b;
@@ -397,7 +448,7 @@ fn run(cfg: &Config, ring: &SharedRing, stop: &AtomicBool) -> Result<()> {
                 produced += n as u64;
             }
             // Deriva entre relojes: si una entrada acumula de mas, se descarta lo viejo.
-            for i in inputs.iter_mut() {
+            for i in system.inputs_mut().chain(inputs.iter_mut()) {
                 let max = (delay * 4) as usize;
                 if i.queue.len() > max {
                     let extra = i.queue.len() - delay as usize;
@@ -430,5 +481,124 @@ fn run(cfg: &Config, ring: &SharedRing, stop: &AtomicBool) -> Result<()> {
             }
         }
         Ok(())
+    }
+}
+
+/// The system audio: one loopback of the whole output or, when some app is left out, one
+/// process loopback per recorded app.
+#[derive(Default)]
+struct SystemAudio {
+    loopback: Option<Input>,
+    /// (pid, stream) per recorded process tree.
+    apps: Vec<(u32, Input)>,
+    /// Pids that failed to open, so the log isn't flooded every second.
+    failed: Vec<u32>,
+}
+
+impl SystemAudio {
+    unsafe fn sync(&mut self, enumerator: &IMMDeviceEnumerator, cfg: &Config) -> Result<()> {
+        if !cfg.per_app_audio() {
+            if !self.apps.is_empty() {
+                crate::log!("audio: every app is recorded, back to the full system loopback");
+                self.apps.clear();
+            }
+            if self.loopback.is_none() {
+                self.loopback = Some(Input::open(enumerator, "sistema", eRender, 1.0, false)?);
+            }
+            return Ok(());
+        }
+        if self.loopback.take().is_some() {
+            crate::log!("audio: recording app by app");
+        }
+        let procs = crate::app_audio::session_processes();
+        let wanted: Vec<u32> = procs.iter().filter(|p| cfg.app_recorded(&p.app_exe)).map(|p| p.pid).collect();
+        let roots = crate::app_audio::tree_roots(&wanted, &crate::app_audio::parent_map());
+        self.apps.retain(|(pid, i)| {
+            let keep = roots.contains(pid);
+            if !keep {
+                crate::log!("audio: stopped {}", i.name);
+            }
+            keep
+        });
+        self.failed.retain(|pid| roots.contains(pid));
+        for pid in roots {
+            if self.apps.iter().any(|(p, _)| *p == pid) || self.failed.contains(&pid) {
+                continue;
+            }
+            let exe = procs.iter().find(|p| p.pid == pid).map_or("?", |p| p.exe.as_str());
+            match Input::open_app(pid, exe) {
+                Ok(i) => {
+                    crate::log!("audio: recording {}", i.name);
+                    self.apps.push((pid, i));
+                }
+                Err(e) => {
+                    crate::log!("audio: could not record {exe} ({pid}): {e}");
+                    self.failed.push(pid);
+                }
+            }
+        }
+        Ok(())
+    }
+
+    unsafe fn drain(&mut self) -> Result<()> {
+        if let Some(l) = self.loopback.as_mut() {
+            l.drain()?;
+        }
+        // A per-app stream that fails (its process is gone) is just dropped.
+        self.apps.retain_mut(|(_, i)| match i.drain() {
+            Ok(()) => true,
+            Err(e) => {
+                crate::log!("audio: {} ended: {e}", i.name);
+                false
+            }
+        });
+        Ok(())
+    }
+
+    fn inputs_mut(&mut self) -> impl Iterator<Item = &mut Input> {
+        self.loopback.iter_mut().chain(self.apps.iter_mut().map(|(_, i)| i))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Needs real audio sessions: `cargo test per_app_capture -- --ignored --nocapture`.
+    #[test]
+    #[ignore]
+    fn per_app_capture() {
+        unsafe {
+            let _ = CoInitializeEx(None, COINIT_MULTITHREADED);
+            let procs = crate::app_audio::session_processes();
+            let pids: Vec<u32> = procs.iter().map(|p| p.pid).collect();
+            let roots = crate::app_audio::tree_roots(&pids, &crate::app_audio::parent_map());
+            let mut inputs = Vec::new();
+            for p in &procs {
+                let root = roots.contains(&p.pid);
+                println!("{} {} app={} root={} name={:?}", p.pid, p.exe, p.app_exe, root, crate::app_audio::display_name(&p.app_path));
+                if root {
+                    match Input::open_app(p.pid, &p.exe) {
+                        Ok(i) => inputs.push(i),
+                        Err(e) => println!("  open failed: {e}"),
+                    }
+                }
+            }
+            let mut peak = vec![0.0f32; inputs.len()];
+            let mut count = vec![0usize; inputs.len()];
+            for _ in 0..300 {
+                std::thread::sleep(Duration::from_millis(10));
+                for (k, i) in inputs.iter_mut().enumerate() {
+                    i.drain().unwrap();
+                    count[k] += i.queue.len();
+                    for [a, b] in i.queue.drain(..) {
+                        peak[k] = peak[k].max(a.abs()).max(b.abs());
+                    }
+                }
+            }
+            for (k, i) in inputs.iter().enumerate() {
+                println!("{}: {} samples in 3 s, peak {:.3}", i.name, count[k], peak[k]);
+            }
+        }
     }
 }

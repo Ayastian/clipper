@@ -36,21 +36,21 @@ use windows::Win32::UI::WindowsAndMessaging::*;
 // ---------------------------------------------------------------------------------------
 // Paleta (0xRRGGBB). Fondo y acento verde iguales al aviso flotante.
 
-const C_BG: u32 = 0x141418;
-const C_CARD: u32 = 0x1d1d23;
-const C_BORDER: u32 = 0x2a2a33;
-const C_FIELD: u32 = 0x27272f;
-const C_FIELD_HOVER: u32 = 0x31313b;
-const C_THUMB: u32 = 0x40404d;
-const C_TEXT: u32 = 0xf0f0f4;
-const C_DIM: u32 = 0x9d9daa;
-const C_FAINT: u32 = 0x62626e;
-const C_ACCENT: u32 = 0x78c850;
-const C_ACCENT_HOVER: u32 = 0x8ad664;
-const C_ON_ACCENT: u32 = 0x0f1d09;
-const C_WARN: u32 = 0xe8b04a;
-const C_KNOB_OFF: u32 = 0xb4b4c0;
-const C_KNOB_ON: u32 = 0xffffff;
+pub(crate) const C_BG: u32 = 0x141418;
+pub(crate) const C_CARD: u32 = 0x1d1d23;
+pub(crate) const C_BORDER: u32 = 0x2a2a33;
+pub(crate) const C_FIELD: u32 = 0x27272f;
+pub(crate) const C_FIELD_HOVER: u32 = 0x31313b;
+pub(crate) const C_THUMB: u32 = 0x40404d;
+pub(crate) const C_TEXT: u32 = 0xf0f0f4;
+pub(crate) const C_DIM: u32 = 0x9d9daa;
+pub(crate) const C_FAINT: u32 = 0x62626e;
+pub(crate) const C_ACCENT: u32 = 0x78c850;
+pub(crate) const C_ACCENT_HOVER: u32 = 0x8ad664;
+pub(crate) const C_ON_ACCENT: u32 = 0x0f1d09;
+pub(crate) const C_WARN: u32 = 0xe8b04a;
+pub(crate) const C_KNOB_OFF: u32 = 0xb4b4c0;
+pub(crate) const C_KNOB_ON: u32 = 0xffffff;
 
 // Medidas en DIP (px a 96 dpi).
 const WIN_W: f32 = 884.0;
@@ -121,6 +121,8 @@ enum Hit {
     Folder,
     /// Boton "Buscar ahora" (actualizaciones).
     CheckUpdates,
+    /// Equalizer button: opens the app audio window.
+    AppAudio,
     Save,
     Cancel,
 }
@@ -190,6 +192,51 @@ pub fn capturing() -> bool {
     STATE.with(|s| s.try_borrow().ok().and_then(|g| g.as_ref().map(|s| s.capturing)).unwrap_or(false))
 }
 
+/// Choices from the app audio window ("Accept"). They're applied with Save, like the rest.
+pub fn set_audio_apps(new_apps: bool, apps: Vec<crate::config::AudioApp>) {
+    let hwnd = with(|st| {
+        st.cfg.audio_new_apps = new_apps;
+        st.cfg.audio_apps = apps;
+        st.hwnd
+    });
+    if let Some(h) = hwnd {
+        unsafe {
+            let _ = InvalidateRect(h, None, false);
+        }
+    }
+}
+
+/// Subtitle of "System audio": what it records.
+fn system_audio_summary(c: &Config) -> String {
+    if !c.per_app_audio() {
+        return tr("Lo que suena en la PC (salida predeterminada)", "Everything playing on the PC (default output)").to_string();
+    }
+    let names = |record: bool| -> Vec<String> {
+        c.audio_apps.iter().filter(|a| a.record == record).map(|a| if a.name.is_empty() { a.exe.clone() } else { a.name.clone() }).collect()
+    };
+    if c.audio_new_apps {
+        format!("{} {}", tr("Todo menos:", "Everything except:"), names(false).join(", "))
+    } else {
+        let on = names(true);
+        if on.is_empty() {
+            tr("Ninguna app (solo micrófono)", "No apps (microphone only)").to_string()
+        } else {
+            format!("{} {}", tr("Solo:", "Only:"), on.join(", "))
+        }
+    }
+}
+
+/// Equalizer glyph: three sliders.
+unsafe fn equalizer_icon(p: &Painter, r: D2D_RECT_F, c: u32) {
+    let cx = (r.left + r.right) / 2.0;
+    let cy = (r.top + r.bottom) / 2.0;
+    for (dx, knob) in [(-5.5f32, 2.5f32), (0.0, -3.0), (5.5, 1.0)] {
+        let x = cx + dx;
+        p.line(x, cy - 6.5, x, cy + 6.5, 1.5, c, 0.9);
+        p.fill(rect(x - 2.5, cy + knob - 1.5, 5.0, 3.0), 1.5, c, 1.0);
+    }
+}
+
 /// Abre la ventana (o la trae al frente si ya esta abierta). Solo desde el hilo de UI.
 pub fn open() {
     if let Some(h) = hwnd() {
@@ -209,7 +256,7 @@ pub fn open() {
 // ---------------------------------------------------------------------------------------
 // Helpers
 
-fn col(rgb: u32, a: f32) -> D2D1_COLOR_F {
+pub(crate) fn col(rgb: u32, a: f32) -> D2D1_COLOR_F {
     D2D1_COLOR_F {
         r: ((rgb >> 16) & 0xff) as f32 / 255.0,
         g: ((rgb >> 8) & 0xff) as f32 / 255.0,
@@ -218,7 +265,7 @@ fn col(rgb: u32, a: f32) -> D2D1_COLOR_F {
     }
 }
 
-fn mix(a: u32, b: u32, t: f32) -> u32 {
+pub(crate) fn mix(a: u32, b: u32, t: f32) -> u32 {
     let ch = |s: u32| -> u32 {
         let x = ((a >> s) & 0xff) as f32;
         let y = ((b >> s) & 0xff) as f32;
@@ -227,19 +274,19 @@ fn mix(a: u32, b: u32, t: f32) -> u32 {
     ch(16) | ch(8) | ch(0)
 }
 
-fn colorref(rgb: u32) -> u32 {
+pub(crate) fn colorref(rgb: u32) -> u32 {
     ((rgb & 0xff) << 16) | (rgb & 0xff00) | ((rgb >> 16) & 0xff)
 }
 
-fn rect(x: f32, y: f32, w: f32, h: f32) -> D2D_RECT_F {
+pub(crate) fn rect(x: f32, y: f32, w: f32, h: f32) -> D2D_RECT_F {
     D2D_RECT_F { left: x, top: y, right: x + w, bottom: y + h }
 }
 
-fn contains(r: &D2D_RECT_F, x: f32, y: f32) -> bool {
+pub(crate) fn contains(r: &D2D_RECT_F, x: f32, y: f32) -> bool {
     x >= r.left && x < r.right && y >= r.top && y < r.bottom
 }
 
-fn u16s(s: &str) -> Vec<u16> {
+pub(crate) fn u16s(s: &str) -> Vec<u16> {
     s.encode_utf16().collect()
 }
 
@@ -311,7 +358,7 @@ fn toggle_on(st: &State, t: Tog) -> bool {
 // ---------------------------------------------------------------------------------------
 // Creacion
 
-unsafe fn allow_dark_menus() {
+pub(crate) unsafe fn allow_dark_menus() {
     // uxtheme #135 SetPreferredAppMode(ForceDark) y #136 FlushMenuThemes: el menu de fuentes
     // (y el de la bandeja) salen oscuros.
     type SetPreferredAppMode = unsafe extern "system" fn(i32) -> i32;
@@ -327,7 +374,7 @@ unsafe fn allow_dark_menus() {
     }
 }
 
-unsafe fn text_format(dw: &IDWriteFactory, size: f32, weight: DWRITE_FONT_WEIGHT) -> windows::core::Result<IDWriteTextFormat> {
+pub(crate) unsafe fn text_format(dw: &IDWriteFactory, size: f32, weight: DWRITE_FONT_WEIGHT) -> windows::core::Result<IDWriteTextFormat> {
     let f = dw.CreateTextFormat(w!("Segoe UI"), None, weight, DWRITE_FONT_STYLE_NORMAL, DWRITE_FONT_STRETCH_NORMAL, size, w!("es-es"))?;
     f.SetParagraphAlignment(DWRITE_PARAGRAPH_ALIGNMENT_CENTER)?;
     f.SetWordWrapping(DWRITE_WORD_WRAPPING_NO_WRAP)?;
@@ -468,13 +515,13 @@ unsafe fn create() -> windows::core::Result<()> {
 // ---------------------------------------------------------------------------------------
 // Dibujo
 
-struct Painter<'a> {
-    rt: &'a ID2D1HwndRenderTarget,
-    brush: &'a ID2D1SolidColorBrush,
+pub(crate) struct Painter<'a> {
+    pub rt: &'a ID2D1HwndRenderTarget,
+    pub brush: &'a ID2D1SolidColorBrush,
 }
 
 impl Painter<'_> {
-    unsafe fn fill(&self, r: D2D_RECT_F, radius: f32, c: u32, a: f32) {
+    pub unsafe fn fill(&self, r: D2D_RECT_F, radius: f32, c: u32, a: f32) {
         self.brush.SetColor(&col(c, a));
         if radius > 0.0 {
             self.rt.FillRoundedRectangle(&D2D1_ROUNDED_RECT { rect: r, radiusX: radius, radiusY: radius }, self.brush);
@@ -483,31 +530,31 @@ impl Painter<'_> {
         }
     }
 
-    unsafe fn stroke(&self, r: D2D_RECT_F, radius: f32, c: u32, a: f32) {
+    pub unsafe fn stroke(&self, r: D2D_RECT_F, radius: f32, c: u32, a: f32) {
         self.brush.SetColor(&col(c, a));
         let r = D2D_RECT_F { left: r.left + 0.5, top: r.top + 0.5, right: r.right - 0.5, bottom: r.bottom - 0.5 };
         self.rt.DrawRoundedRectangle(&D2D1_ROUNDED_RECT { rect: r, radiusX: radius, radiusY: radius }, self.brush, 1.0, None);
     }
 
-    unsafe fn circle(&self, x: f32, y: f32, r: f32, c: u32, a: f32) {
+    pub unsafe fn circle(&self, x: f32, y: f32, r: f32, c: u32, a: f32) {
         self.brush.SetColor(&col(c, a));
         self.rt.FillEllipse(&D2D1_ELLIPSE { point: D2D_POINT_2F { x, y }, radiusX: r, radiusY: r }, self.brush);
     }
 
-    unsafe fn line(&self, x0: f32, y0: f32, x1: f32, y1: f32, w: f32, c: u32, a: f32) {
+    pub unsafe fn line(&self, x0: f32, y0: f32, x1: f32, y1: f32, w: f32, c: u32, a: f32) {
         self.brush.SetColor(&col(c, a));
         self.rt.DrawLine(D2D_POINT_2F { x: x0, y: y0 }, D2D_POINT_2F { x: x1, y: y1 }, self.brush, w, None);
     }
 
-    unsafe fn text(&self, s: &str, r: D2D_RECT_F, f: &IDWriteTextFormat, c: u32, a: f32, align: DWRITE_TEXT_ALIGNMENT) {
+    pub unsafe fn text(&self, s: &str, r: D2D_RECT_F, f: &IDWriteTextFormat, c: u32, a: f32, align: DWRITE_TEXT_ALIGNMENT) {
         let _ = f.SetTextAlignment(align);
         self.brush.SetColor(&col(c, a));
         self.rt.DrawText(&u16s(s), f, &r, self.brush, D2D1_DRAW_TEXT_OPTIONS_CLIP, DWRITE_MEASURING_MODE_NATURAL);
     }
 }
 
-const LEFT: DWRITE_TEXT_ALIGNMENT = DWRITE_TEXT_ALIGNMENT_LEADING;
-const CENTER: DWRITE_TEXT_ALIGNMENT = DWRITE_TEXT_ALIGNMENT_CENTER;
+pub(crate) const LEFT: DWRITE_TEXT_ALIGNMENT = DWRITE_TEXT_ALIGNMENT_LEADING;
+pub(crate) const CENTER: DWRITE_TEXT_ALIGNMENT = DWRITE_TEXT_ALIGNMENT_CENTER;
 
 unsafe fn paint(st: &mut State) {
     if st.rt.is_none() {
@@ -663,12 +710,9 @@ unsafe fn draw(st: &mut State, p: &Painter) {
     st.hits.push((br, Hit::Folder));
 
     let card = section(p, f, "AUDIO", x, card.bottom + 18.0, RIGHT_W, 3.0 * AUDIO_ROW_H + 12.0);
+    let system_sub = system_audio_summary(&st.cfg);
     let items = [
-        (
-            Tog::Audio,
-            tr("Audio del sistema", "System audio"),
-            tr("Lo que suena en la PC (salida predeterminada)", "Everything playing on the PC (default output)"),
-        ),
+        (Tog::Audio, tr("Audio del sistema", "System audio"), system_sub.as_str()),
         (Tog::Mic, tr("Micrófono", "Microphone"), tr("Entrada predeterminada, en la misma pista", "Default input, mixed into the same track")),
         (
             Tog::Denoise,
@@ -684,10 +728,25 @@ unsafe fn draw(st: &mut State, p: &Painter) {
         let enabled = *t != Tog::Denoise || st.cfg.microphone;
         let a = if enabled { 1.0 } else { 0.4 };
         let tx = card.left + 18.0;
-        let tw = card.right - card.left - 18.0 - 76.0;
+        // System audio also has the app audio button, left of its switch.
+        let extra = if *t == Tog::Audio { 44.0 } else { 0.0 };
+        let tw = card.right - card.left - 18.0 - 76.0 - extra;
         p.text(title, rect(tx, ry + 9.0, tw, 20.0), &f.body, C_TEXT, a, LEFT);
         p.text(sub, rect(tx, ry + 29.0, tw, 17.0), &f.small, C_DIM, a, LEFT);
         toggle(st, p, *t, card.right - 18.0 - 44.0, ry + (AUDIO_ROW_H - 24.0) / 2.0, enabled);
+        if *t == Tog::Audio {
+            let br = rect(card.right - 18.0 - 44.0 - 12.0 - 32.0, ry + (AUDIO_ROW_H - 32.0) / 2.0, 32.0, 32.0);
+            let on = st.cfg.audio;
+            let hov = on && st.hover == Some(Hit::AppAudio);
+            p.fill(br, 8.0, if hov { C_FIELD_HOVER } else { C_FIELD }, if on { 1.0 } else { 0.4 });
+            if st.cfg.per_app_audio() && on {
+                p.stroke(br, 8.0, C_ACCENT, 0.8);
+            }
+            equalizer_icon(p, br, if on { C_TEXT } else { C_DIM });
+            if on {
+                st.hits.push((br, Hit::AppAudio));
+            }
+        }
     }
 
     // Memoria estimada
@@ -923,6 +982,11 @@ unsafe fn activate(hwnd: HWND, hit: Hit) {
         Hit::Source => pick_source(hwnd),
         Hit::Folder => browse(hwnd),
         Hit::CheckUpdates => crate::update::spawn_check(true),
+        Hit::AppAudio => {
+            if let Some((new_apps, apps)) = with(|st| (st.cfg.audio_new_apps, st.cfg.audio_apps.clone())) {
+                crate::mixer::open(hwnd, new_apps, apps);
+            }
+        }
         Hit::Save => save_and_close(hwnd),
         Hit::Cancel => {
             let _ = DestroyWindow(hwnd);

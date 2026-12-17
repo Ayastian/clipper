@@ -1,5 +1,6 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
+mod app_audio;
 mod audio;
 mod autostart;
 mod buffer;
@@ -8,6 +9,7 @@ mod config;
 mod hotkey;
 mod i18n;
 mod mf;
+mod mixer;
 mod pipeline;
 mod save;
 mod settings;

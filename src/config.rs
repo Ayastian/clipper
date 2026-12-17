@@ -71,6 +71,26 @@ pub struct Config {
     pub language: Lang,
     /// Buscar una version nueva en GitHub al iniciar.
     pub check_updates: bool,
+    /// Record apps that aren't in `audio_apps` (apps you haven't chosen for yet).
+    pub audio_new_apps: bool,
+    /// Per-app choices for the system audio, remembered by executable even while the app is
+    /// closed. Must stay the last field: TOML writes arrays of tables after plain values.
+    pub audio_apps: Vec<AudioApp>,
+}
+
+/// One app in the audio mixer window.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct AudioApp {
+    /// Lowercase file name, e.g. "spotify.exe".
+    pub exe: String,
+    /// Name shown in the window (the executable's description).
+    #[serde(default)]
+    pub name: String,
+    /// Full path, to show its icon while the app is closed.
+    #[serde(default)]
+    pub path: PathBuf,
+    /// Whether its audio is recorded.
+    pub record: bool,
 }
 
 impl Default for Config {
@@ -96,6 +116,8 @@ impl Default for Config {
             hotkey: crate::hotkey::DEFAULT.to_string(),
             language: Lang::Auto,
             check_updates: true,
+            audio_new_apps: true,
+            audio_apps: Vec::new(),
         }
     }
 }
@@ -169,6 +191,11 @@ impl Config {
         if crate::hotkey::Hotkey::parse(&self.hotkey).is_none() {
             self.hotkey = crate::hotkey::DEFAULT.to_string();
         }
+        for a in self.audio_apps.iter_mut() {
+            a.exe = a.exe.to_lowercase();
+        }
+        let mut seen = std::collections::HashSet::new();
+        self.audio_apps.retain(|a| !a.exe.is_empty() && seen.insert(a.exe.clone()));
         if self.source == Source::Window && self.window_exe.is_empty() && self.window_title.is_empty() {
             self.source = Source::Monitor;
         }
@@ -181,7 +208,21 @@ impl Config {
         a.hotkey = other.hotkey.clone();
         a.language = other.language;
         a.check_updates = other.check_updates;
+        // The audio thread follows the per-app choices live.
+        a.audio_new_apps = other.audio_new_apps;
+        a.audio_apps = other.audio_apps.clone();
         a == *other
+    }
+
+    /// Is this app's audio recorded?
+    pub fn app_recorded(&self, exe: &str) -> bool {
+        self.audio_apps.iter().find(|a| a.exe == exe).map_or(self.audio_new_apps, |a| a.record)
+    }
+
+    /// Does the system audio have to be captured app by app (some app is left out)?
+    /// Otherwise it's a single loopback of the whole output, which is cheaper.
+    pub fn per_app_audio(&self) -> bool {
+        !self.audio_new_apps || self.audio_apps.iter().any(|a| !a.record)
     }
 
     /// Hay alguna fuente de audio (sistema o microfono)?

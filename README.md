@@ -38,6 +38,8 @@ without running a full recording suite in the background.
 - **Monitor or window capture.** A captured window can be resized (it's letterboxed) or
   closed: Clipper keeps the buffer and picks the window up again when it reopens.
 - **System audio + microphone** mixed into one AAC track, each with its own toggle.
+- **Per-app audio.** Choose which apps get recorded (say the game and Discord, but not your
+  music) in a mixer-style window. Choices are remembered per app, even while it's closed.
 - **RNNoise noise suppression** on the microphone: removes clicks, typing and fan noise for
   roughly 2 % of one CPU core.
 - **Small footprint.** One ~1.8 MB exe with no runtime dependencies. The buffer stores
@@ -81,6 +83,10 @@ Clipper runs in the system tray.
 - **Double-click** the tray icon, or choose *Settings…*, to change the source, quality,
   seconds, folder, audio, shortcut, language, **start with Windows** and updates. **Enter**
   saves, **Esc** closes.
+- **App audio:** the equalizer button next to *System audio* opens a window with one column
+  per app. Uncheck the apps you don't want in your clips. Apps you haven't chosen for yet
+  follow the *New apps* column, and a closed app you unchecked stays off when it opens again.
+  Changes apply without restarting the capture.
 - **Shortcut:** click the field and press the combination. Use Ctrl, Alt or Win with any key;
   F1–F24, Pause and Scroll Lock also work on their own. If another app already owns the
   combination, Clipper tells you and keeps the old one.
@@ -122,6 +128,8 @@ also edit by hand (restart Clipper afterwards).
 | `hotkey` | `"Alt+F10"` | e.g. `"Ctrl+Shift+F9"`, `"F8"` |
 | `language` | `"auto"` | `"auto"` (installer choice, then Windows language), `"en"` or `"es"` |
 | `check_updates` | true | Check for updates and install them automatically on startup |
+| `audio_new_apps` | true | Record apps that aren't listed in `audio_apps` |
+| `audio_apps` | (none) | Per-app choices, written by the App audio window: `exe`, `name`, `path`, `record` |
 
 ## How it works
 
@@ -138,6 +146,11 @@ Threads: `ui` (tray, shortcut, notification and settings window on one message l
 `video` and `audio`. The video is VBR with a 2× peak, so busy scenes get more bits.
 `max_buffer_mb` is the hard cap. The settings UI is drawn with Direct2D/DirectWrite, and
 everything it creates is released when the window closes.
+
+With every app checked, the system audio is one loopback of the whole output. Once an app is
+left out, Clipper switches to Windows' application loopback API instead: one capture per
+recorded app, re-checked every second so apps that open or close are picked up. Checking
+every app again goes back to the single loopback.
 
 ## Building from source
 
