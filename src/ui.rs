@@ -10,7 +10,11 @@ use windows::core::{w, PCWSTR};
 use windows::Win32::Foundation::*;
 use windows::Win32::Graphics::Gdi::*;
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
-use windows::Win32::UI::Input::KeyboardAndMouse::{RegisterHotKey, UnregisterHotKey, MOD_NOREPEAT};
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
+use windows::Win32::UI::Input::KeyboardAndMouse::{
+    GetAsyncKeyState, RegisterHotKey, UnregisterHotKey, MOD_ALT, MOD_CONTROL, MOD_NOREPEAT, MOD_SHIFT, MOD_WIN, VK_CONTROL,
+    VK_LWIN, VK_MENU, VK_RWIN, VK_SHIFT,
+};
 use windows::Win32::UI::Controls::{LoadIconMetric, LIM_LARGE, LIM_SMALL};
 use windows::Win32::UI::Shell::*;
 use windows::Win32::UI::WindowsAndMessaging::*;
@@ -47,6 +51,67 @@ fn main_hwnd() -> HWND {
     HWND(MAIN_HWND.get().copied().unwrap_or(0) as *mut _)
 }
 
+// Low-level keyboard hook as a fallback for RegisterHotKey. Some games (League of Legends,
+// for one) read the keyboard with raw input and RIDEV_NOHOTKEYS, so WM_HOTKEY never arrives
+// while they're in the foreground. The hook sees the key anyway.
+/// Shortcut the hook watches: (mods << 16) | vk, or 0 when disabled.
+static HOOK_KEY: AtomicU32 = AtomicU32::new(0);
+/// The shortcut key is held down (ignore auto-repeat until it's released).
+static HOOK_DOWN: AtomicBool = AtomicBool::new(false);
+/// Last time a save was triggered by the shortcut (ms), so hook + WM_HOTKEY save only once.
+static LAST_TRIGGER: AtomicU64 = AtomicU64::new(0);
+
+fn set_hook_key(h: Option<Hotkey>) {
+    HOOK_KEY.store(h.map_or(0, |h| (h.mods.0 << 16) | (h.vk & 0xffff)), Ordering::Relaxed);
+}
+
+/// Shortcut pressed (from the hook or WM_HOTKEY): saves unless it was just triggered.
+fn shortcut_pressed() {
+    let now = unsafe { windows::Win32::System::SystemInformation::GetTickCount64() };
+    let last = LAST_TRIGGER.load(Ordering::Relaxed);
+    if now.saturating_sub(last) < 500 {
+        return;
+    }
+    LAST_TRIGGER.store(now, Ordering::Relaxed);
+    unsafe {
+        let _ = PostMessageW(main_hwnd(), WM_COMMAND, WPARAM(CMD_SAVE), LPARAM(0));
+    }
+}
+
+unsafe extern "system" fn keyboard_hook(code: i32, wp: WPARAM, lp: LPARAM) -> LRESULT {
+    let key = HOOK_KEY.load(Ordering::Relaxed);
+    if code == HC_ACTION as i32 && key != 0 {
+        let kb = &*(lp.0 as *const KBDLLHOOKSTRUCT);
+        if kb.vkCode == key & 0xffff {
+            let msg = wp.0 as u32;
+            if msg == WM_KEYDOWN || msg == WM_SYSKEYDOWN {
+                if !HOOK_DOWN.swap(true, Ordering::Relaxed) {
+                    let down = |vk: u16| GetAsyncKeyState(vk as i32) < 0;
+                    let mut held = 0;
+                    if down(VK_CONTROL.0) {
+                        held |= MOD_CONTROL.0;
+                    }
+                    if down(VK_MENU.0) {
+                        held |= MOD_ALT.0;
+                    }
+                    if down(VK_SHIFT.0) {
+                        held |= MOD_SHIFT.0;
+                    }
+                    if down(VK_LWIN.0) || down(VK_RWIN.0) {
+                        held |= MOD_WIN.0;
+                    }
+                    if held == key >> 16 {
+                        shortcut_pressed();
+                    }
+                }
+            } else {
+                HOOK_DOWN.store(false, Ordering::Relaxed);
+            }
+        }
+    }
+    CallNextHookEx(None, code, wp, lp)
+}
+
 /// Registra el atajo global (solo desde el hilo de UI). Si falla (otra app lo usa) se
 /// vuelve a registrar el anterior y devuelve false.
 pub fn register_hotkey(text: &str) -> bool {
@@ -59,6 +124,7 @@ pub fn register_hotkey(text: &str) -> bool {
         let _ = UnregisterHotKey(main_hwnd(), HOTKEY_ID);
         if RegisterHotKey(main_hwnd(), HOTKEY_ID, h.mods | MOD_NOREPEAT, h.vk).is_ok() {
             *cur = text.to_string();
+            set_hook_key(Some(h));
             return true;
         }
         crate::log!("no se pudo registrar el atajo {text}");
@@ -67,6 +133,7 @@ pub fn register_hotkey(text: &str) -> bool {
                 cur.clear();
             }
         }
+        set_hook_key(Hotkey::parse(&cur));
     }
     false
 }
@@ -79,8 +146,10 @@ pub fn suspend_hotkey(suspend: bool) {
     unsafe {
         if suspend {
             let _ = UnregisterHotKey(main_hwnd(), HOTKEY_ID);
+            set_hook_key(None);
         } else {
             let _ = RegisterHotKey(main_hwnd(), HOTKEY_ID, h.mods | MOD_NOREPEAT, h.vk);
+            set_hook_key(Some(h));
         }
     }
 }
@@ -187,6 +256,10 @@ pub fn run(tx: Sender<Request>) -> ! {
         let nid = tray_data(main, hinst);
         let _ = Shell_NotifyIconW(NIM_ADD, &nid);
 
+        // Installed on this thread, so it needs this message loop to keep running.
+        if SetWindowsHookExW(WH_KEYBOARD_LL, Some(keyboard_hook), hinst, 0).is_err() {
+            crate::log!("could not install the keyboard hook; using RegisterHotKey only");
+        }
         let hk = crate::pipeline::current_config().hotkey;
         if !register_hotkey(&hk) {
             let label = crate::hotkey::display_str(&hk);
@@ -282,7 +355,7 @@ pub fn quit() {
 unsafe extern "system" fn main_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRESULT {
     match msg {
         WM_HOTKEY if wp.0 as i32 == HOTKEY_ID => {
-            request_save();
+            shortcut_pressed();
             LRESULT(0)
         }
         WM_TRAY => {
